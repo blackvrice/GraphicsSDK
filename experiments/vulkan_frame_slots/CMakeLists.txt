@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.25)
+project(GraphicsSDKVulkanFrameSlotsCandidate LANGUAGES CXX)
+
+enable_testing()
+set(GFX_VULKAN_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/../../.deps/Vulkan-Headers/include" CACHE PATH "Path to Vulkan headers")
+
+add_executable(vulkan_frame_slots_candidate VulkanFrameSlotsTests.cpp)
+target_include_directories(vulkan_frame_slots_candidate PRIVATE "${GFX_VULKAN_HEADERS}")
+target_compile_features(vulkan_frame_slots_candidate PRIVATE cxx_std_23)
+set_target_properties(vulkan_frame_slots_candidate PROPERTIES CXX_EXTENSIONS OFF)
+if(MSVC)
+  target_compile_options(vulkan_frame_slots_candidate PRIVATE /W4 /permissive- /EHsc /utf-8)
+else()
+  target_compile_options(vulkan_frame_slots_candidate PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vulkan_frame_slots_candidate COMMAND vulkan_frame_slots_candidate)
