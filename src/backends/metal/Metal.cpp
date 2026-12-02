@@ -502,6 +502,9 @@ MTLPixelFormat pixelFormat(Format f) {
     case Format::NV12:
     case Format::P010:
         return MTLPixelFormatInvalid;
+    case Format::D24UNormS8UInt: return MTLPixelFormatDepth24Unorm_Stencil8;
+    case Format::D32FloatS8UInt: return MTLPixelFormatDepth32Float_Stencil8;
+    case Format::D16UNorm: return MTLPixelFormatDepth16Unorm;
     }
     return MTLPixelFormatInvalid;
 }
@@ -1845,7 +1848,7 @@ struct MetalDevice final : Device {
             result.sampleCounts = 0u;
             return result;
         }
-        const bool isDepth = format == Format::D32Float;
+        const bool isDepth = isDepthStencilFormat(format);
         const bool isCompressed = blockInfo->compressed;
         const bool isSrgb = format == Format::RGBA8SRGB || format == Format::BGRA8SRGB;
         result.texture2D = true;

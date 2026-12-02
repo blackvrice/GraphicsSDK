@@ -50,6 +50,11 @@ public:
     // Invalid viewports fail without modifying the previously active viewport.
     [[nodiscard]] virtual Result<void> setViewport(const Viewport& viewport) = 0;
     [[nodiscard]] virtual Result<void> setScissor(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height) = 0;
+    // Sets the dynamic stencil reference value used during an active render pass (reset to 0 on beginRenderPass).
+    [[nodiscard]] virtual Result<void> setStencilReference(std::uint32_t reference) {
+        (void)reference;
+        return std::unexpected(Error{ErrorCode::Unsupported, "setStencilReference is unsupported on this backend"});
+    }
     [[nodiscard]] virtual Result<void> draw(std::uint32_t vertices, std::uint32_t instances=1, std::uint32_t firstVertex=0, std::uint32_t firstInstance=0) = 0;
     // Caller guarantees that index values + baseVertex address valid vertex data.
     [[nodiscard]] virtual Result<void> drawIndexed(std::uint32_t indices, std::uint32_t instances=1, std::uint32_t firstIndex=0, std::int32_t baseVertex=0, std::uint32_t firstInstance=0) = 0;

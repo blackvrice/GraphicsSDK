@@ -3858,6 +3858,41 @@
       ]
     },
     {
+      "id": "P9-SHD-03",
+      "phase": 9,
+      "group": "P9-SHD",
+      "title": "0.2.0 실전 3D 파이프라인 상태 완성 (Rasterizer·MRT Blend·Topology·Stencil·StoreOp)",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P9-SHD-02"
+      ],
+      "work": "공개 API에 RasterizerState(Cull/FrontFace/Fill/DepthBias/DepthClip), BlendState(MRT 독립 블렌딩·Custom Blend·WriteMask), PrimitiveTopology, StencilState+setStencilReference, Depth-Stencil 포맷 3종(D24UNormS8UInt/D32FloatS8UInt/D16UNorm), LoadOp::DontCare/StoreOp를 추가하고 D3D12/Vulkan/Metal 백엔드에 구현했다. Windows 2GPU(GTX 1660 SUPER + Intel UHD 770) D3D12(GBV 0오류)·WARP·Vulkan(고정 VVL 1.3.290 0오류) 픽셀 일치 검증을 완료했다.",
+      "done_when": "CPU 계약·거부 경계와 D3D12/Vulkan 2GPU+WARP+Validation 0오류 픽셀 일치 검증 및 보고서.",
+      "evidence": [
+        "docs/V020_PIPELINE_STATE_REPORT.md",
+        "tests/PipelineStateTests.cpp"
+      ]
+    },
+    {
+      "id": "P9-SHD-04",
+      "phase": 9,
+      "group": "P9-SHD",
+      "title": "0.2.0 실전 3D 파이프라인 상태 Linux Vulkan 및 macOS Metal 실기/CI 검증",
+      "status": "todo",
+      "gate": "followup",
+      "depends_on": [
+        "P9-SHD-03"
+      ],
+      "work": "P9-SHD-03의 Rasterizer/Blend/Topology/Stencil/StoreOp 구현에 대해 Metal 전체 파이프라인 상태 연동 및 Linux Vulkan/macOS Metal 실기 또는 CI 검증을 완료한다.",
+      "done_when": "Linux Vulkan 및 macOS Metal에서 gfx_pipeline_state_tests 픽셀 일치 통과.",
+      "requires": "Linux Vulkan 및 macOS Metal 실행 환경(CI 또는 실기)",
+      "evidence": [
+        "docs/V020_PIPELINE_STATE_REPORT.md",
+        "tests/PipelineStateTests.cpp"
+      ]
+    },
+    {
       "id": "P9-CMP-01",
       "phase": 9,
       "group": "P9-CMP",

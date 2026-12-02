@@ -28,6 +28,40 @@ struct VertexLayout {
 };
 // Portable structural validation; an empty layout preserves SV_VertexID-only shaders.
 [[nodiscard]] Result<void> validateVertexLayout(const VertexLayout&);
+enum class CullMode { None, Back, Front };
+enum class FrontFace { CounterClockwise, Clockwise };
+enum class FillMode { Solid, Wireframe };
+enum class PrimitiveTopology { TriangleList, TriangleStrip, LineList, LineStrip, PointList };
+enum class BlendFactor { Zero, One, SrcColor, InvSrcColor, SrcAlpha, InvSrcAlpha, DstAlpha, InvDstAlpha, DstColor, InvDstColor };
+enum class BlendOp { Add, Subtract, ReverseSubtract, Min, Max };
+struct RasterizerState {
+    CullMode cullMode{CullMode::None};
+    FrontFace frontFace{FrontFace::CounterClockwise};
+    FillMode fillMode{FillMode::Solid};
+    float depthBias{0.0f};
+    float slopeScaledDepthBias{0.0f};
+    bool depthClipEnabled{true};
+    bool operator==(const RasterizerState&) const = default;
+};
+struct ColorBlendAttachment {
+    bool enabled{};
+    BlendFactor srcColor{BlendFactor::SrcAlpha};
+    BlendFactor dstColor{BlendFactor::InvSrcAlpha};
+    BlendOp colorOp{BlendOp::Add};
+    BlendFactor srcAlpha{BlendFactor::One};
+    BlendFactor dstAlpha{BlendFactor::Zero};
+    BlendOp alphaOp{BlendOp::Add};
+    std::uint8_t writeMask{0xFu};
+    bool operator==(const ColorBlendAttachment&) const = default;
+};
+struct BlendState {
+    bool independentBlend{};
+    std::vector<ColorBlendAttachment> attachments;
+    bool operator==(const BlendState&) const = default;
+};
+[[nodiscard]] Result<void> validateRasterizerState(const RasterizerState&);
+[[nodiscard]] Result<void> validateBlendState(const BlendState&, std::size_t colorTargetCount);
+[[nodiscard]] Result<void> validatePrimitiveTopology(PrimitiveTopology);
 struct GraphicsPipelineDesc {
     ShaderBinary vertex, fragment;
     Format colorFormat{Format::RGBA8UNorm};
@@ -36,6 +70,9 @@ struct GraphicsPipelineDesc {
     BindingLayout bindingLayout;
     std::optional<RenderTargetLayout> renderTargets;
     DepthState depthState;
+    RasterizerState rasterizer;
+    BlendState blendState;
+    PrimitiveTopology topology{PrimitiveTopology::TriangleList};
     bool operator==(const GraphicsPipelineDesc&) const = default;
 };
 struct ComputePipelineDesc {

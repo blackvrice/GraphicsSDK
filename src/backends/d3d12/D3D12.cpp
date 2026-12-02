@@ -71,8 +71,69 @@ DXGI_FORMAT native(Format format) {
     case Format::RG16UNorm: return DXGI_FORMAT_R16G16_UNORM;
     case Format::NV12: return DXGI_FORMAT_NV12;
     case Format::P010: return DXGI_FORMAT_P010;
+    case Format::D24UNormS8UInt: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case Format::D32FloatS8UInt: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    case Format::D16UNorm: return DXGI_FORMAT_D16_UNORM;
     default: return DXGI_FORMAT_UNKNOWN;
     }
+}
+D3D12_BLEND toD3D12Blend(BlendFactor f) {
+    switch (f) {
+    case BlendFactor::Zero: return D3D12_BLEND_ZERO;
+    case BlendFactor::One: return D3D12_BLEND_ONE;
+    case BlendFactor::SrcColor: return D3D12_BLEND_SRC_COLOR;
+    case BlendFactor::InvSrcColor: return D3D12_BLEND_INV_SRC_COLOR;
+    case BlendFactor::SrcAlpha: return D3D12_BLEND_SRC_ALPHA;
+    case BlendFactor::InvSrcAlpha: return D3D12_BLEND_INV_SRC_ALPHA;
+    case BlendFactor::DstAlpha: return D3D12_BLEND_DEST_ALPHA;
+    case BlendFactor::InvDstAlpha: return D3D12_BLEND_INV_DEST_ALPHA;
+    case BlendFactor::DstColor: return D3D12_BLEND_DEST_COLOR;
+    case BlendFactor::InvDstColor: return D3D12_BLEND_INV_DEST_COLOR;
+    }
+    return D3D12_BLEND_ONE;
+}
+D3D12_BLEND_OP toD3D12BlendOp(BlendOp op) {
+    switch (op) {
+    case BlendOp::Add: return D3D12_BLEND_OP_ADD;
+    case BlendOp::Subtract: return D3D12_BLEND_OP_SUBTRACT;
+    case BlendOp::ReverseSubtract: return D3D12_BLEND_OP_REV_SUBTRACT;
+    case BlendOp::Min: return D3D12_BLEND_OP_MIN;
+    case BlendOp::Max: return D3D12_BLEND_OP_MAX;
+    }
+    return D3D12_BLEND_OP_ADD;
+}
+D3D12_STENCIL_OP toD3D12StencilOp(StencilOp op) {
+    switch (op) {
+    case StencilOp::Keep: return D3D12_STENCIL_OP_KEEP;
+    case StencilOp::Zero: return D3D12_STENCIL_OP_ZERO;
+    case StencilOp::Replace: return D3D12_STENCIL_OP_REPLACE;
+    case StencilOp::IncrementClamp: return D3D12_STENCIL_OP_INCR_SAT;
+    case StencilOp::DecrementClamp: return D3D12_STENCIL_OP_DECR_SAT;
+    case StencilOp::Invert: return D3D12_STENCIL_OP_INVERT;
+    case StencilOp::IncrementWrap: return D3D12_STENCIL_OP_INCR;
+    case StencilOp::DecrementWrap: return D3D12_STENCIL_OP_DECR;
+    }
+    return D3D12_STENCIL_OP_KEEP;
+}
+D3D12_PRIMITIVE_TOPOLOGY_TYPE toD3D12TopologyType(PrimitiveTopology t) {
+    switch (t) {
+    case PrimitiveTopology::TriangleList:
+    case PrimitiveTopology::TriangleStrip: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    case PrimitiveTopology::LineList:
+    case PrimitiveTopology::LineStrip: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    case PrimitiveTopology::PointList: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    }
+    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+}
+D3D_PRIMITIVE_TOPOLOGY toD3D12Topology(PrimitiveTopology t) {
+    switch (t) {
+    case PrimitiveTopology::TriangleList: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    case PrimitiveTopology::TriangleStrip: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    case PrimitiveTopology::LineList: return D3D_PRIMITIVE_TOPOLOGY_LINELIST;
+    case PrimitiveTopology::LineStrip: return D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
+    case PrimitiveTopology::PointList: return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+    }
+    return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 }
 DXGI_FORMAT dxgiSwapChainStorageFormat(Format format) {
     switch (format) {
@@ -636,10 +697,11 @@ struct DXTexture final : Texture, Retirable {
             if(FAILED(result))return owner->failure(result,"Create DSV heap failed");
             auto handle=dsv->GetCPUDescriptorHandleForHeapStart();
             D3D12_DEPTH_STENCIL_VIEW_DESC view{};
-            view.Format=DXGI_FORMAT_D32_FLOAT;
+            view.Format=native(desc.format);
             view.ViewDimension=desc.sampleCount>1u?D3D12_DSV_DIMENSION_TEXTURE2DMS:D3D12_DSV_DIMENSION_TEXTURE2D;
             owner->device->CreateDepthStencilView(resource.Get(),&view,handle);
-            handle.ptr+=owner->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);view.Flags=D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+            handle.ptr+=owner->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+            view.Flags=hasStencilFormat(desc.format)?(D3D12_DSV_FLAG_READ_ONLY_DEPTH|D3D12_DSV_FLAG_READ_ONLY_STENCIL):D3D12_DSV_FLAG_READ_ONLY_DEPTH;
             owner->device->CreateDepthStencilView(resource.Get(),&view,handle);
         }
         return {};
@@ -670,6 +732,7 @@ struct DXPipeline final : Pipeline, Retirable {
     ComPtr<ID3D12RootSignature> root;
     RenderTargetLayout renderTargets;
     DepthState depthState;
+    PrimitiveTopology topology{PrimitiveTopology::TriangleList};
     bool sampled{};
     bool isCompute{};
     BindingLayout bindings;
@@ -1312,9 +1375,13 @@ struct DXCommands final : CommandList {
         if(depth) {
             use(depth->tracker,depth->resource,Memory::Device,!pass.depth.readOnly);retain(depthHeap);depthHandle=depthHeap->GetCPUDescriptorHandleForHeapStart();
             if(pass.depth.readOnly)depthHandle.ptr+=owner->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-            if(pass.depth.load==LoadOp::Clear)list->ClearDepthStencilView(depthHandle,D3D12_CLEAR_FLAG_DEPTH,pass.depth.clear,0,0,nullptr);
+            D3D12_CLEAR_FLAGS clearFlags = static_cast<D3D12_CLEAR_FLAGS>(0);
+            if(pass.depth.load==LoadOp::Clear)clearFlags |= D3D12_CLEAR_FLAG_DEPTH;
+            if(hasStencilFormat(depth->desc.format) && pass.depth.stencilLoad==LoadOp::Clear)clearFlags |= D3D12_CLEAR_FLAG_STENCIL;
+            if(clearFlags != 0)list->ClearDepthStencilView(depthHandle,clearFlags,pass.depth.clear,pass.depth.clearStencil,0,nullptr);
         }
         list->OMSetRenderTargets(static_cast<UINT>(colors.size()),colors.empty()?nullptr:handles.data(),FALSE,depth?&depthHandle:nullptr);
+        list->OMSetStencilRef(0);
         colorTargets=std::move(colors);depthTarget=std::move(depth);depthReadOnly=pass.depth.readOnly;renderPass=true;
         D3D12_VIEWPORT viewport{0,0,static_cast<float>(passWidth),static_cast<float>(passHeight),0,1};
         D3D12_RECT scissor{0,0,static_cast<LONG>(passWidth),static_cast<LONG>(passHeight)};
@@ -1335,7 +1402,7 @@ struct DXCommands final : CommandList {
         pipeline = object; retain(object->root); retain(object->pso); textureBound = false;
         boundResources.clear();
         list->SetPipelineState(object->pso.Get()); list->SetGraphicsRootSignature(object->root.Get());
-        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); return {};
+        list->IASetPrimitiveTopology(toD3D12Topology(object->topology)); return {};
     }
     Result<void> bindTexture(const TexturePtr& ptr) override {
         auto status = ready(); if (!status) return status;
@@ -1448,6 +1515,13 @@ struct DXCommands final : CommandList {
             return invalid("Scissor outside target", ErrorCode::InvalidArgument);
         D3D12_RECT rect{static_cast<LONG>(x), static_cast<LONG>(y), static_cast<LONG>(x+width), static_cast<LONG>(y+height)};
         list->RSSetScissorRects(1, &rect); return {};
+    }
+    Result<void> setStencilReference(std::uint32_t reference) override {
+        auto status = ready(); if (!status) return status;
+        if (qType != QueueType::Graphics) return invalid("setStencilReference requires a Graphics command list", ErrorCode::InvalidArgument);
+        if (!renderPass) return invalid("setStencilReference requires an active render pass", ErrorCode::InvalidState);
+        list->OMSetStencilRef(reference);
+        return {};
     }
     Result<void> bindVertexBuffer(UINT slot,const BufferPtr& ptr,UINT stride,std::uint64_t offset,std::uint64_t size) override {
         auto status=ready();if(!status)return status;
@@ -2436,7 +2510,7 @@ public:
         }
         if (FAILED(hr)) return state->failure(hr, "Query D3D12 format support failed");
         const auto s1 = nativeSupport.Support1;
-        const bool isDepth = format == Format::D32Float;
+        const bool isDepth = isDepthStencilFormat(format);
         const bool isCompressed = blockInfo->compressed;
         const bool isPlanar = isMultiPlanarFormat(format);
         result.texture2D = (s1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0;
@@ -2852,7 +2926,9 @@ public:
             }
             state->device->CreateDepthStencilView(parent->resource.Get(), &dsvDesc, handle);
             handle.ptr += state->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-            dsvDesc.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+            dsvDesc.Flags = hasStencilFormat(parent->desc.format)
+                ? (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)
+                : D3D12_DSV_FLAG_READ_ONLY_DEPTH;
             state->device->CreateDepthStencilView(parent->resource.Get(), &dsvDesc, handle);
         } else if (resolved->usage == TextureViewUsage::Storage) {
             view->uavDesc.Format = viewFormat;
@@ -2993,20 +3069,59 @@ public:
         if (FAILED(result)) return state->failure(result, "Root signature serialization failed");
         result = state->device->CreateRootSignature(0, binary->GetBufferPointer(), binary->GetBufferSize(), IID_PPV_ARGS(&pipeline->root));
         if (FAILED(result)) return state->failure(result, "Root signature creation failed");
+        if (auto rOk = validateRasterizerState(desc.rasterizer); !rOk) return std::unexpected(rOk.error());
+        if (auto bOk = validateBlendState(desc.blendState, targets.colors.size()); !bOk) return std::unexpected(bOk.error());
+        if (auto tOk = validatePrimitiveTopology(desc.topology); !tOk) return std::unexpected(tOk.error());
+        pipeline->topology = desc.topology;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
         pso.pRootSignature = pipeline->root.Get(); pso.VS = {desc.vertex.bytes.data(), desc.vertex.bytes.size()}; pso.PS = {desc.fragment.bytes.data(), desc.fragment.bytes.size()};
         pso.InputLayout={inputs.data(),static_cast<UINT>(inputs.size())};
-        pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pso.RasterizerState.DepthClipEnable = TRUE;
+        pso.RasterizerState.FillMode = desc.rasterizer.fillMode == FillMode::Wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
+        pso.RasterizerState.CullMode = desc.rasterizer.cullMode == CullMode::Back ? D3D12_CULL_MODE_BACK :
+            (desc.rasterizer.cullMode == CullMode::Front ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_NONE);
+        pso.RasterizerState.FrontCounterClockwise = desc.rasterizer.frontFace == FrontFace::CounterClockwise ? TRUE : FALSE;
+        pso.RasterizerState.DepthBias = static_cast<INT>(desc.rasterizer.depthBias);
+        pso.RasterizerState.SlopeScaledDepthBias = desc.rasterizer.slopeScaledDepthBias;
+        pso.RasterizerState.DepthClipEnable = desc.rasterizer.depthClipEnabled ? TRUE : FALSE;
         pso.RasterizerState.MultisampleEnable = targets.sampleCount > 1u ? TRUE : FALSE;
-        auto& blend = pso.BlendState.RenderTarget[0]; blend.BlendEnable = desc.alphaBlend;
-        blend.SrcBlend = D3D12_BLEND_SRC_ALPHA; blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; blend.BlendOp = D3D12_BLEND_OP_ADD;
-        blend.SrcBlendAlpha = D3D12_BLEND_ONE; blend.DestBlendAlpha = D3D12_BLEND_ZERO; blend.BlendOpAlpha = D3D12_BLEND_OP_ADD; blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pso.BlendState.IndependentBlendEnable = desc.blendState.independentBlend ? TRUE : FALSE;
+        if (desc.blendState.attachments.empty()) {
+            auto& blend = pso.BlendState.RenderTarget[0]; blend.BlendEnable = desc.alphaBlend;
+            blend.SrcBlend = D3D12_BLEND_SRC_ALPHA; blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; blend.BlendOp = D3D12_BLEND_OP_ADD;
+            blend.SrcBlendAlpha = D3D12_BLEND_ONE; blend.DestBlendAlpha = D3D12_BLEND_ZERO; blend.BlendOpAlpha = D3D12_BLEND_OP_ADD; blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+            blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        } else {
+            const UINT blendCount = desc.blendState.independentBlend ? static_cast<UINT>(desc.blendState.attachments.size()) : 1u;
+            for (UINT i = 0; i < blendCount; ++i) {
+                const auto& src = desc.blendState.attachments[i];
+                auto& dst = pso.BlendState.RenderTarget[i];
+                dst.BlendEnable = src.enabled ? TRUE : FALSE;
+                dst.SrcBlend = toD3D12Blend(src.srcColor);
+                dst.DestBlend = toD3D12Blend(src.dstColor);
+                dst.BlendOp = toD3D12BlendOp(src.colorOp);
+                dst.SrcBlendAlpha = toD3D12Blend(src.srcAlpha);
+                dst.DestBlendAlpha = toD3D12Blend(src.dstAlpha);
+                dst.BlendOpAlpha = toD3D12BlendOp(src.alphaOp);
+                dst.LogicOp = D3D12_LOGIC_OP_NOOP;
+                dst.RenderTargetWriteMask = src.writeMask;
+            }
+        }
         pso.DepthStencilState.DepthEnable=desc.depthState.testEnabled;
         pso.DepthStencilState.DepthWriteMask=desc.depthState.writeEnabled?D3D12_DEPTH_WRITE_MASK_ALL:D3D12_DEPTH_WRITE_MASK_ZERO;
         pso.DepthStencilState.DepthFunc=static_cast<D3D12_COMPARISON_FUNC>(static_cast<UINT>(desc.depthState.compare)+1);
+        pso.DepthStencilState.StencilEnable = desc.depthState.stencil.enabled ? TRUE : FALSE;
+        pso.DepthStencilState.StencilReadMask = desc.depthState.stencil.readMask;
+        pso.DepthStencilState.StencilWriteMask = desc.depthState.stencil.writeMask;
+        auto fillStencilFace = [](D3D12_DEPTH_STENCILOP_DESC& dst, const StencilFaceState& src) {
+            dst.StencilFailOp = toD3D12StencilOp(src.failOp);
+            dst.StencilDepthFailOp = toD3D12StencilOp(src.depthFailOp);
+            dst.StencilPassOp = toD3D12StencilOp(src.passOp);
+            dst.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(static_cast<UINT>(src.compare) + 1);
+        };
+        fillStencilFace(pso.DepthStencilState.FrontFace, desc.depthState.stencil.front);
+        fillStencilFace(pso.DepthStencilState.BackFace, desc.depthState.stencil.back);
         pso.DSVFormat=targets.depth?native(*targets.depth):DXGI_FORMAT_UNKNOWN;
-        pso.SampleMask = UINT_MAX; pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pso.SampleMask = UINT_MAX; pso.PrimitiveTopologyType = toD3D12TopologyType(desc.topology);
         pso.NumRenderTargets=static_cast<UINT>(targets.colors.size());for(UINT i=0;i<pso.NumRenderTargets;++i)pso.RTVFormats[i]=native(targets.colors[i]);
         pso.SampleDesc.Count=targets.sampleCount;pso.SampleDesc.Quality=0;
         std::uint64_t psoKey = 14695981039346656037ull;
@@ -3037,6 +3152,12 @@ public:
         }
         mixKey(&desc.alphaBlend, sizeof(desc.alphaBlend));
         mixKey(&desc.depthState, sizeof(desc.depthState));
+        mixKey(&desc.rasterizer, sizeof(desc.rasterizer));
+        mixKey(&desc.topology, sizeof(desc.topology));
+        mixKey(&desc.blendState.independentBlend, sizeof(desc.blendState.independentBlend));
+        const auto baCount = desc.blendState.attachments.size();
+        mixKey(&baCount, sizeof(baCount));
+        if (baCount > 0) mixKey(desc.blendState.attachments.data(), sizeof(ColorBlendAttachment) * baCount);
         mixKey(&targets.sampleCount, sizeof(targets.sampleCount));
         mixKey(&pso.NumRenderTargets, sizeof(pso.NumRenderTargets));
         mixKey(pso.RTVFormats, sizeof(DXGI_FORMAT) * pso.NumRenderTargets);

@@ -326,7 +326,7 @@ Result<std::vector<Candidate>> candidates(const std::shared_ptr<Instance>& insta
     X(CreateSampler) X(DestroySampler) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CmdBindDescriptorSets) \
     X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
-    X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdDispatch) X(CmdDispatchIndirect) \
+    X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdSetStencilReference) X(CmdDraw) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdDispatch) X(CmdDispatchIndirect) \
     X(MapMemory) X(UnmapMemory) X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) \
     X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdCopyBuffer) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(GetFenceStatus) X(WaitForFences) X(CreateSemaphore) X(DestroySemaphore)
@@ -342,6 +342,9 @@ struct NativeDevice {
     bool incrementalPresent{};
     bool timelineSemaphores{};
     bool memoryBudget{};
+    bool fillModeNonSolid{};
+    bool independentBlend{};
+    bool depthClamp{};
     bool externalMemoryWin32{};
     bool externalSemaphoreWin32{};
     PFN_vkCmdInsertDebugUtilsLabelEXT CmdInsertDebugUtilsLabelEXT{};
@@ -984,8 +987,67 @@ VkFormat textureFormat(Format f) {
     case Format::RG16UNorm: return VK_FORMAT_R16G16_UNORM;
     case Format::NV12: return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
     case Format::P010: return VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    case Format::D24UNormS8UInt: return VK_FORMAT_D24_UNORM_S8_UINT;
+    case Format::D32FloatS8UInt: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    case Format::D16UNorm: return VK_FORMAT_D16_UNORM;
     }
     return VK_FORMAT_UNDEFINED;
+}
+VkAttachmentLoadOp vkLoadOp(LoadOp op) {
+    if (op == LoadOp::Clear) return VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (op == LoadOp::Load) return VK_ATTACHMENT_LOAD_OP_LOAD;
+    return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+}
+VkAttachmentStoreOp vkStoreOp(StoreOp op) {
+    return op == StoreOp::Store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+}
+VkBlendFactor vkBlendFactor(BlendFactor f) {
+    switch (f) {
+    case BlendFactor::Zero: return VK_BLEND_FACTOR_ZERO;
+    case BlendFactor::One: return VK_BLEND_FACTOR_ONE;
+    case BlendFactor::SrcColor: return VK_BLEND_FACTOR_SRC_COLOR;
+    case BlendFactor::InvSrcColor: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case BlendFactor::SrcAlpha: return VK_BLEND_FACTOR_SRC_ALPHA;
+    case BlendFactor::InvSrcAlpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case BlendFactor::DstAlpha: return VK_BLEND_FACTOR_DST_ALPHA;
+    case BlendFactor::InvDstAlpha: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    case BlendFactor::DstColor: return VK_BLEND_FACTOR_DST_COLOR;
+    case BlendFactor::InvDstColor: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    }
+    return VK_BLEND_FACTOR_ONE;
+}
+VkBlendOp vkBlendOp(BlendOp op) {
+    switch (op) {
+    case BlendOp::Add: return VK_BLEND_OP_ADD;
+    case BlendOp::Subtract: return VK_BLEND_OP_SUBTRACT;
+    case BlendOp::ReverseSubtract: return VK_BLEND_OP_REVERSE_SUBTRACT;
+    case BlendOp::Min: return VK_BLEND_OP_MIN;
+    case BlendOp::Max: return VK_BLEND_OP_MAX;
+    }
+    return VK_BLEND_OP_ADD;
+}
+VkStencilOp vkStencilOp(StencilOp op) {
+    switch (op) {
+    case StencilOp::Keep: return VK_STENCIL_OP_KEEP;
+    case StencilOp::Zero: return VK_STENCIL_OP_ZERO;
+    case StencilOp::Replace: return VK_STENCIL_OP_REPLACE;
+    case StencilOp::IncrementClamp: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+    case StencilOp::DecrementClamp: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+    case StencilOp::Invert: return VK_STENCIL_OP_INVERT;
+    case StencilOp::IncrementWrap: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+    case StencilOp::DecrementWrap: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+    }
+    return VK_STENCIL_OP_KEEP;
+}
+VkPrimitiveTopology vkTopology(PrimitiveTopology t) {
+    switch (t) {
+    case PrimitiveTopology::TriangleList: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    case PrimitiveTopology::TriangleStrip: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    case PrimitiveTopology::LineList: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    case PrimitiveTopology::LineStrip: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+    case PrimitiveTopology::PointList: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    }
+    return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 }
 VkFormat multiPlanarPlaneVkFormat(Format parentFormat, std::uint32_t planeSlice) {
     if (parentFormat == Format::NV12) {
@@ -999,7 +1061,12 @@ VkFormat multiPlanarPlaneVkFormat(Format parentFormat, std::uint32_t planeSlice)
     return VK_FORMAT_UNDEFINED;
 }
 unsigned texelBytes(Format f) { return f == Format::RGBA16Float ? 8u : 4u; }
-VkImageAspectFlags imageAspect(const Allocation& a) { return a.textureDesc.depthStencil ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
+VkImageAspectFlags imageAspect(const Allocation& a) {
+    if (!a.textureDesc.depthStencil) return VK_IMAGE_ASPECT_COLOR_BIT;
+    return hasStencilFormat(a.textureDesc.format)
+        ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+        : VK_IMAGE_ASPECT_DEPTH_BIT;
+}
 std::array<VkSubpassDependency, 2> passDependencies() {
     // ALL_COMMANDS in a subpass dependency covers graphics, so include TRANSFER explicitly.
     constexpr auto attachmentStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -1606,8 +1673,8 @@ struct VulkanCommands final : CommandList {
             VkAttachmentDescription attachment{};
             attachment.format = textureFormat(a->textureDesc.format);
             attachment.samples = vulkanSampleCount(a->textureDesc.sampleCount);
-            attachment.loadOp = color.load == LoadOp::Clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            attachment.loadOp = vkLoadOp(color.load);
+            attachment.storeOp = vkStoreOp(color.store);
             attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             references.push_back({static_cast<std::uint32_t>(attachments.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
@@ -1636,12 +1703,15 @@ struct VulkanCommands final : CommandList {
             const auto use = find(a);
             if (depth.load == LoadOp::Load && !(use ? use->contentsInitialized : a->contentsInitialized)) return fail(ErrorCode::InvalidState, "Depth Load requires initialized contents");
             colors.push_back(a); views.push_back(nativeView);
-            VkAttachmentDescription attachment{}; attachment.format = VK_FORMAT_D32_SFLOAT; attachment.samples = vulkanSampleCount(a->textureDesc.sampleCount);
-            attachment.loadOp = depth.load == LoadOp::Clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            VkAttachmentDescription attachment{}; attachment.format = textureFormat(a->textureDesc.format); attachment.samples = vulkanSampleCount(a->textureDesc.sampleCount);
+            attachment.loadOp = vkLoadOp(depth.load);
+            attachment.storeOp = vkStoreOp(depth.store);
+            const bool withStencil = hasStencilFormat(a->textureDesc.format);
+            attachment.stencilLoadOp = withStencil ? vkLoadOp(depth.stencilLoad) : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            attachment.stencilStoreOp = withStencil ? vkStoreOp(depth.stencilStore) : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             attachment.initialLayout = attachment.finalLayout = imageLayout(shadow(a));
             depthReference = {static_cast<unsigned>(attachments.size()), attachment.initialLayout}; attachments.push_back(attachment);
-            VkClearValue clear{}; clear.depthStencil = {depth.clear, 0}; clears.push_back(clear);
+            VkClearValue clear{}; clear.depthStencil = {depth.clear, depth.clearStencil}; clears.push_back(clear);
         }
         // Complete validation and reserve every retention slot before changing recording state.
         record->uses.reserve(record->uses.size() + colors.size()); record->passes.reserve(record->passes.size() + 1);
@@ -1680,6 +1750,7 @@ struct VulkanCommands final : CommandList {
         const VkViewport viewport{0, float(passH), float(passW), -float(passH), 0, 1};
         const VkRect2D scissor{{0, 0}, {passW, passH}};
         owner->native->CmdSetViewport(record->command, 0, 1, &viewport); owner->native->CmdSetScissor(record->command, 0, 1, &scissor);
+        owner->native->CmdSetStencilReference(record->command, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
         record->inPass = true;
         if (owner->profiler) owner->profiler->recordRenderPass();
         return {};
@@ -1869,6 +1940,13 @@ struct VulkanCommands final : CommandList {
             return fail(ErrorCode::InvalidArgument, "Scissor extent outside active attachment");
         const VkRect2D scissor{{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {width, height}};
         owner->native->CmdSetScissor(record->command, 0, 1, &scissor); return {};
+    }
+    Result<void> setStencilReference(std::uint32_t reference) override {
+        if (auto ok = ready(); !ok) return ok;
+        if (qType != QueueType::Graphics) return fail(ErrorCode::InvalidArgument, "setStencilReference requires a Graphics command list");
+        if (!record->inPass) return fail(ErrorCode::InvalidState, "setStencilReference requires an active render pass");
+        owner->native->CmdSetStencilReference(record->command, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+        return {};
     }
     Result<void> draw(std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) override {
         if (auto ok = ready(); !ok) return ok;
@@ -2702,7 +2780,7 @@ struct VulkanDevice final : Device {
         VkFormatProperties props{};
         owner->native->instance->GetPhysicalDeviceFormatProperties(owner->physical, vkFormat, &props);
         const auto features = props.optimalTilingFeatures;
-        const bool isDepth = format == Format::D32Float;
+        const bool isDepth = isDepthStencilFormat(format);
         const bool isCompressed = blockInfo->compressed;
         const bool isPlanar = isMultiPlanarFormat(format);
         result.copySource = (features & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0;
@@ -3507,9 +3585,11 @@ struct VulkanDevice final : Device {
         }
         VkAttachmentReference depthReference{};
         if (targets.depth) {
-            VkAttachmentDescription a{}; a.format = VK_FORMAT_D32_SFLOAT; a.samples = sampleBit;
+            VkAttachmentDescription a{}; a.format = textureFormat(*targets.depth); a.samples = sampleBit;
             a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            const bool withStencil = hasStencilFormat(*targets.depth);
+            a.stencilLoadOp = withStencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.stencilStoreOp = withStencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             depthReference = {static_cast<unsigned>(attachments.size()), a.initialLayout}; attachments.push_back(a);
         }
@@ -3525,23 +3605,69 @@ struct VulkanDevice final : Device {
         VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         input.vertexBindingDescriptionCount = static_cast<std::uint32_t>(bindings.size()); input.pVertexBindingDescriptions = bindings.data();
         input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size()); input.pVertexAttributeDescriptions = attributes.data();
-        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO}; assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        if (auto rOk = validateRasterizerState(desc.rasterizer); !rOk) return std::unexpected(rOk.error());
+        if (auto bOk = validateBlendState(desc.blendState, targets.colors.size()); !bOk) return std::unexpected(bOk.error());
+        if (auto tOk = validatePrimitiveTopology(desc.topology); !tOk) return std::unexpected(tOk.error());
+        if (desc.rasterizer.fillMode == FillMode::Wireframe && !owner->native->fillModeNonSolid)
+            return fail(ErrorCode::Unsupported, "Adapter does not support FillMode::Wireframe (fillModeNonSolid)");
+        if (desc.blendState.independentBlend && !owner->native->independentBlend)
+            return fail(ErrorCode::Unsupported, "Adapter does not support independentBlend");
+        if (!desc.rasterizer.depthClipEnabled && !owner->native->depthClamp)
+            return fail(ErrorCode::Unsupported, "Adapter does not support depthClipEnabled=false (depthClamp)");
+        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO}; assembly.topology = vkTopology(desc.topology);
         VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; viewport.viewportCount = viewport.scissorCount = 1;
-        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; raster.polygonMode = VK_POLYGON_MODE_FILL; raster.cullMode = VK_CULL_MODE_NONE; raster.frontFace = VK_FRONT_FACE_CLOCKWISE; raster.lineWidth = 1;
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster.depthClampEnable = desc.rasterizer.depthClipEnabled ? VK_FALSE : VK_TRUE;
+        raster.polygonMode = desc.rasterizer.fillMode == FillMode::Wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        raster.cullMode = desc.rasterizer.cullMode == CullMode::Back ? VK_CULL_MODE_BACK_BIT :
+            (desc.rasterizer.cullMode == CullMode::Front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
+        // Negative viewport height aligns Vulkan's NDC Y-up with D3D12/Metal screen-space winding directly.
+        raster.frontFace = desc.rasterizer.frontFace == FrontFace::CounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        raster.depthBiasEnable = (desc.rasterizer.depthBias != 0.0f || desc.rasterizer.slopeScaledDepthBias != 0.0f) ? VK_TRUE : VK_FALSE;
+        raster.depthBiasConstantFactor = desc.rasterizer.depthBias;
+        raster.depthBiasSlopeFactor = desc.rasterizer.slopeScaledDepthBias;
+        raster.lineWidth = 1;
         VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; samples.rasterizationSamples = sampleBit;
         std::vector<VkPipelineColorBlendAttachmentState> blending(targets.colors.size());
-        for (auto& b : blending) {
-            b.blendEnable = desc.alphaBlend; b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; b.colorBlendOp = VK_BLEND_OP_ADD;
-            b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; b.alphaBlendOp = VK_BLEND_OP_ADD; b.colorWriteMask = 15;
+        if (desc.blendState.attachments.empty()) {
+            for (auto& b : blending) {
+                b.blendEnable = desc.alphaBlend; b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; b.colorBlendOp = VK_BLEND_OP_ADD;
+                b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; b.alphaBlendOp = VK_BLEND_OP_ADD; b.colorWriteMask = 15;
+            }
+        } else {
+            for (std::size_t i = 0; i < blending.size(); ++i) {
+                const auto& src = desc.blendState.independentBlend ? desc.blendState.attachments[i] : desc.blendState.attachments[0];
+                auto& b = blending[i];
+                b.blendEnable = src.enabled ? VK_TRUE : VK_FALSE;
+                b.srcColorBlendFactor = vkBlendFactor(src.srcColor);
+                b.dstColorBlendFactor = vkBlendFactor(src.dstColor);
+                b.colorBlendOp = vkBlendOp(src.colorOp);
+                b.srcAlphaBlendFactor = vkBlendFactor(src.srcAlpha);
+                b.dstAlphaBlendFactor = vkBlendFactor(src.dstAlpha);
+                b.alphaBlendOp = vkBlendOp(src.alphaOp);
+                b.colorWriteMask = src.writeMask;
+            }
         }
         VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; blend.attachmentCount = static_cast<std::uint32_t>(blending.size()); blend.pAttachments = blending.data();
-        const VkDynamicState dynamicStates[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dynamic.dynamicStateCount = 2; dynamic.pDynamicStates = dynamicStates;
+        const VkDynamicState dynamicStates[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dynamic.dynamicStateCount = 3; dynamic.pDynamicStates = dynamicStates;
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; info.stageCount = hasFragment ? 2 : 1; info.pStages = shaderStages; info.pVertexInputState = &input; info.pInputAssemblyState = &assembly;
         info.pViewportState = &viewport; info.pRasterizationState = &raster; info.pMultisampleState = &samples; info.pColorBlendState = &blend; info.pDynamicState = &dynamic;
         VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         depth.depthTestEnable = desc.depthState.testEnabled; depth.depthWriteEnable = desc.depthState.writeEnabled;
         depth.depthCompareOp = static_cast<VkCompareOp>(desc.depthState.compare); // Both enumerations use Never..Always order.
+        depth.stencilTestEnable = desc.depthState.stencil.enabled ? VK_TRUE : VK_FALSE;
+        auto fillVkStencilFace = [&](VkStencilOpState& dst, const StencilFaceState& src) {
+            dst.failOp = vkStencilOp(src.failOp);
+            dst.depthFailOp = vkStencilOp(src.depthFailOp);
+            dst.passOp = vkStencilOp(src.passOp);
+            dst.compareOp = static_cast<VkCompareOp>(src.compare);
+            dst.compareMask = desc.depthState.stencil.readMask;
+            dst.writeMask = desc.depthState.stencil.writeMask;
+            dst.reference = 0;
+        };
+        fillVkStencilFace(depth.front, desc.depthState.stencil.front);
+        fillVkStencilFace(depth.back, desc.depthState.stencil.back);
         if (targets.depth) info.pDepthStencilState = &depth;
         info.layout = p->layout; info.renderPass = p->pass;
         // Pipeline arrays have defined null/partial-success outputs. Keep every
@@ -4322,6 +4448,12 @@ Result<std::unique_ptr<Device>> createVulkanDevice(DeviceDesc desc) {
     enabled.textureCompressionASTC_LDR = selected->features.textureCompressionASTC_LDR;
     enabled.sparseBinding = selected->features.sparseBinding;
     enabled.sparseResidencyImage2D = selected->features.sparseBinding ? selected->features.sparseResidencyImage2D : VK_FALSE;
+    enabled.fillModeNonSolid = selected->features.fillModeNonSolid;
+    enabled.independentBlend = selected->features.independentBlend;
+    enabled.depthClamp = selected->features.depthClamp;
+    native->fillModeNonSolid = enabled.fillModeNonSolid == VK_TRUE;
+    native->independentBlend = enabled.independentBlend == VK_TRUE;
+    native->depthClamp = enabled.depthClamp == VK_TRUE;
     if (desc.gpuAssistedValidation) {
         enabled.fragmentStoresAndAtomics = selected->features.fragmentStoresAndAtomics;
         enabled.vertexPipelineStoresAndAtomics = selected->features.vertexPipelineStoresAndAtomics;

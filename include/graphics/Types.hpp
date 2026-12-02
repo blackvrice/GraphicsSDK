@@ -49,7 +49,10 @@ enum class Format {
     R16UNorm,
     RG16UNorm,
     NV12,
-    P010
+    P010,
+    D24UNormS8UInt,
+    D32FloatS8UInt,
+    D16UNorm
 };
 struct FormatBlockInfo {
     std::uint32_t blockWidth{1};

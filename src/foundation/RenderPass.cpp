@@ -1,3 +1,4 @@
+#include <graphics/Pipeline.hpp>
 #include <graphics/RenderPass.hpp>
 #include <algorithm>
 #include <cmath>
@@ -16,9 +17,18 @@ bool compressedFormat(Format f) {
     return f >= Format::BC1UNorm && f <= Format::ASTC8x8UNorm;
 }
 bool knownTextureFormat(Format f) {
-    return uncompressedColorFormat(f) || f == Format::D32Float || compressedFormat(f) || isMultiPlanarFormat(f);
+    return uncompressedColorFormat(f) || isDepthStencilFormat(f) || compressedFormat(f) || isMultiPlanarFormat(f);
 }
-bool loadOp(LoadOp op){return op==LoadOp::Clear || op==LoadOp::Load;}
+bool loadOp(LoadOp op){return op==LoadOp::Clear || op==LoadOp::Load || op==LoadOp::DontCare;}
+bool storeOp(StoreOp op){return op==StoreOp::Store || op==StoreOp::DontCare;}
+bool validCompareOp(CompareOp op){return op>=CompareOp::Never && op<=CompareOp::Always;}
+bool validStencilOp(StencilOp op){return op>=StencilOp::Keep && op<=StencilOp::DecrementWrap;}
+bool validStencilFace(const StencilFaceState& face) {
+    return validStencilOp(face.failOp) && validStencilOp(face.depthFailOp) &&
+           validStencilOp(face.passOp) && validCompareOp(face.compare);
+}
+bool validBlendFactor(BlendFactor f){return f>=BlendFactor::Zero && f<=BlendFactor::InvDstColor;}
+bool validBlendOp(BlendOp op){return op>=BlendOp::Add && op<=BlendOp::Max;}
 bool validSampleCount(std::uint32_t n){return n==1u || n==2u || n==4u || n==8u;}
 bool validDimension(TextureDimension d) {
     return d == TextureDimension::Texture2D || d == TextureDimension::Texture1D ||
@@ -39,6 +49,13 @@ std::uint32_t maxMipCount(const TextureDesc& d) {
     }
     return mips;
 }
+}
+bool isDepthStencilFormat(Format format) noexcept {
+    return format == Format::D32Float || format == Format::D24UNormS8UInt ||
+           format == Format::D32FloatS8UInt || format == Format::D16UNorm;
+}
+bool hasStencilFormat(Format format) noexcept {
+    return format == Format::D24UNormS8UInt || format == Format::D32FloatS8UInt;
 }
 bool isMultiPlanarFormat(Format format) noexcept {
     return format == Format::NV12 || format == Format::P010;
@@ -69,6 +86,7 @@ Result<FormatBlockInfo> queryFormatBlockInfo(Format format) {
     case Format::RG8UNorm:
     case Format::R16UNorm:
     case Format::P010:
+    case Format::D16UNorm:
         return FormatBlockInfo{1u, 1u, 2u, false};
     case Format::RG16UNorm:
     case Format::RGBA8UNorm:
@@ -77,8 +95,10 @@ Result<FormatBlockInfo> queryFormatBlockInfo(Format format) {
     case Format::BGRA8SRGB:
     case Format::RGB10A2UNorm:
     case Format::D32Float:
+    case Format::D24UNormS8UInt:
         return FormatBlockInfo{1u, 1u, 4u, false};
     case Format::RGBA16Float:
+    case Format::D32FloatS8UInt:
         return FormatBlockInfo{1u, 1u, 8u, false};
     case Format::BC1UNorm:
     case Format::BC4UNorm:
@@ -105,7 +125,7 @@ Result<void> validateTextureDescription(TextureDesc d) {
     if (!validDimension(d.dimension)) return bad("Unknown texture dimension");
     const auto blockInfo = queryFormatBlockInfo(d.format);
     if (!blockInfo) return std::unexpected(blockInfo.error());
-    if (d.depthStencil != (d.format == Format::D32Float) ||
+    if (d.depthStencil != isDepthStencilFormat(d.format) ||
         (d.depthStencil && (d.renderTarget || d.storage)) ||
         !validSampleCount(d.sampleCount)) {
         return bad("Invalid texture format, attachment usage, or sample count");
@@ -320,13 +340,54 @@ Result<TextureFootprint> computeTexturePlaneFootprint(
     }
     return computeTextureRegionFootprint(*planeFmt, width, height, rowPitch);
 }
+Result<void> validateRasterizerState(const RasterizerState& state) {
+    if (state.cullMode < CullMode::None || state.cullMode > CullMode::Front)
+        return bad("Invalid rasterizer cullMode");
+    if (state.frontFace < FrontFace::CounterClockwise || state.frontFace > FrontFace::Clockwise)
+        return bad("Invalid rasterizer frontFace");
+    if (state.fillMode < FillMode::Solid || state.fillMode > FillMode::Wireframe)
+        return bad("Invalid rasterizer fillMode");
+    if (!std::isfinite(state.depthBias) || !std::isfinite(state.slopeScaledDepthBias))
+        return bad("Rasterizer depth bias parameters must be finite");
+    return {};
+}
+Result<void> validateBlendState(const BlendState& state, std::size_t colorTargetCount) {
+    if (state.attachments.empty()) {
+        if (state.independentBlend) return bad("independentBlend requires explicit blend attachments");
+        return {};
+    }
+    if (state.independentBlend) {
+        if (state.attachments.size() != colorTargetCount)
+            return bad("independentBlend attachment count must match color render target count");
+    } else if (state.attachments.size() != 1u) {
+        return bad("Non-independent blendState expects exactly one attachment entry");
+    }
+    for (const auto& att : state.attachments) {
+        if (!validBlendFactor(att.srcColor) || !validBlendFactor(att.dstColor) ||
+            !validBlendOp(att.colorOp) || !validBlendFactor(att.srcAlpha) ||
+            !validBlendFactor(att.dstAlpha) || !validBlendOp(att.alphaOp) ||
+            att.writeMask > 0xFu) {
+            return bad("Invalid color blend attachment factor, op, or writeMask");
+        }
+    }
+    return {};
+}
+Result<void> validatePrimitiveTopology(PrimitiveTopology topology) {
+    if (topology < PrimitiveTopology::TriangleList || topology > PrimitiveTopology::PointList)
+        return bad("Invalid primitive topology");
+    return {};
+}
 Result<void> validateRenderTargets(const RenderTargetLayout& layout,DepthState depth) {
     if(layout.colors.size()>8 || (layout.colors.empty() && !layout.depth))return bad("Render layout requires 1..8 color attachments or depth");
     if(!validSampleCount(layout.sampleCount))return bad("Render layout sampleCount must be 1, 2, 4, or 8");
     for(auto f:layout.colors)if(!uncompressedColorFormat(f))return bad("Color attachment requires an uncompressed color format");
-    if(layout.depth && *layout.depth!=Format::D32Float)return bad("Only D32Float depth is supported");
-    if(depth.compare<CompareOp::Never || depth.compare>CompareOp::Always ||
+    if(layout.depth && !isDepthStencilFormat(*layout.depth))return bad("Depth attachment requires a depth/stencil format");
+    if(!validCompareOp(depth.compare) ||
        (depth.writeEnabled && !depth.testEnabled) || ((depth.testEnabled || depth.writeEnabled) && !layout.depth))return bad("Invalid depth state or missing depth format");
+    if(!validStencilFace(depth.stencil.front) || !validStencilFace(depth.stencil.back))
+        return bad("Invalid stencil face operation or compare function");
+    if(depth.stencil.enabled && (!layout.depth || !hasStencilFormat(*layout.depth)))
+        return bad("Stencil state requires a depth-stencil format with a stencil plane");
     return {};
 }
 Result<void> validateRenderPass(const RenderPassDesc& pass) {
@@ -359,15 +420,19 @@ Result<void> validateRenderPass(const RenderPassDesc& pass) {
         width=attW;height=attH;samples=d.sampleCount;return {};
     };
     for(const auto& color:pass.colors) {
-        if(!loadOp(color.load))return bad("Invalid color load operation");
+        if(!loadOp(color.load) || !storeOp(color.store))return bad("Invalid color load/store operation");
         if(color.load==LoadOp::Clear && (!std::isfinite(color.clear.r) || !std::isfinite(color.clear.g) || !std::isfinite(color.clear.b) || !std::isfinite(color.clear.a)))return bad("Clear color must be finite");
         auto valid=attachment(color.texture, color.view, false);if(!valid)return valid;
     }
     if(hasDepth) {
         const auto& depth=pass.depth;
-        if(!loadOp(depth.load) || (depth.readOnly && depth.load!=LoadOp::Load) ||
-           (depth.load==LoadOp::Clear && (!std::isfinite(depth.clear) || depth.clear<0 || depth.clear>1)))return bad("Invalid depth load/clear/read-only operation");
+        if(!loadOp(depth.load) || !storeOp(depth.store) || !loadOp(depth.stencilLoad) || !storeOp(depth.stencilStore) ||
+           (depth.readOnly && depth.load!=LoadOp::Load) ||
+           (depth.load==LoadOp::Clear && (!std::isfinite(depth.clear) || depth.clear<0 || depth.clear>1)))return bad("Invalid depth load/store/clear/read-only operation");
         auto valid=attachment(depth.texture, depth.view, true);if(!valid)return valid;
+        const TexturePtr depthTex = depth.view ? depth.view->texture() : depth.texture;
+        if(depth.readOnly && depthTex && hasStencilFormat(depthTex->description().format) && depth.stencilLoad==LoadOp::Clear)
+            return bad("Read-only depth-stencil attachment cannot clear stencil");
     }
     return {};
 }
