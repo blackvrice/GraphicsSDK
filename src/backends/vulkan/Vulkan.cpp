@@ -562,11 +562,18 @@ struct NativeTextureView {
     ~NativeTextureView() { release(); }
 };
 struct NativeBindings {
+    struct DynamicSlot {
+        std::uint64_t baseOffset{};
+        std::uint64_t boundSize{};
+        std::uint64_t bufferSize{};
+        bool isStorage{};
+    };
     std::shared_ptr<NativeDevice> native;
     std::shared_ptr<NativePipeline> pipeline;
     std::vector<std::shared_ptr<Allocation>> resources;
     std::vector<ResourceState> expectedStates;
     std::vector<std::shared_ptr<NativeTextureView>> textureViews;
+    std::vector<DynamicSlot> dynamicSlots;
     VkDescriptorPool pool{};
     VkDescriptorSet set{};
     ~NativeBindings() { if (pool) native->DestroyDescriptorPool(native->handle, pool, nullptr); }
@@ -2079,6 +2086,32 @@ struct VulkanCommands final : CommandList {
             offsetBytes, static_cast<std::uint32_t>(data.size()), data.data());
         return {};
     }
+    Result<void> setDynamicOffsets(std::span<const std::uint32_t> offsets) override {
+        if (auto ok = ready(); !ok) return ok;
+        const auto active = record->inPass ? record->selectedPipeline : record->selectedComputePipeline;
+        auto* snap = record->inPass ? record->selectedBindings : record->selectedComputeBindings;
+        if (!active) return fail(ErrorCode::InvalidState, "setDynamicOffsets requires an active pipeline");
+        if (!snap || !snap->set) return fail(ErrorCode::InvalidState, "setDynamicOffsets requires a prior bindResources/bindComputeResources call");
+        if (snap->dynamicSlots.empty()) return fail(ErrorCode::InvalidState, "Active pipeline declares no dynamicOffset entries");
+        if (offsets.size() != snap->dynamicSlots.size())
+            return fail(ErrorCode::InvalidArgument, "setDynamicOffsets count must match pipeline dynamicOffset entries");
+        for (std::size_t k = 0; k < snap->dynamicSlots.size(); ++k) {
+            const auto& ds = snap->dynamicSlots[k];
+            const std::uint64_t dynOff = offsets[k];
+            const std::uint64_t hwAlign = ds.isStorage
+                ? std::max<std::uint64_t>(256u, owner->limits.minStorageBufferOffsetAlignment)
+                : std::max<std::uint64_t>(256u, owner->limits.minUniformBufferOffsetAlignment);
+            if ((dynOff % 256u) != 0u || (dynOff % hwAlign) != 0u ||
+                ds.baseOffset + ds.boundSize > ds.bufferSize ||
+                dynOff > ds.bufferSize - (ds.baseOffset + ds.boundSize)) {
+                return fail(ErrorCode::InvalidArgument, "Dynamic buffer offset must be aligned and within bound buffer size");
+            }
+        }
+        const VkPipelineBindPoint bp = record->inPass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
+        owner->native->CmdBindDescriptorSets(record->command, bp, active->layout, 0, 1, &snap->set,
+            static_cast<std::uint32_t>(offsets.size()), offsets.data());
+        return {};
+    }
     Result<void> bindTexture(const TexturePtr& texture) override {
         if (auto ok = ready(); !ok) return ok;
         if (!record->selectedPipeline || !record->selectedPipeline->sampled) return fail(ErrorCode::InvalidState, "bindTexture requires sampledTexture pipeline");
@@ -2152,25 +2185,41 @@ struct VulkanCommands final : CommandList {
             if (shadow(*a) != ResourceState::ConstantBuffer) return fail(ErrorCode::InvalidState, "Constant binding requires ConstantBuffer state");
             snapshot->resources[*at] = *a; buffers[*at] = {(*a)->buffer, b.offset, b.size};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w.dstBinding = b.binding; w.dstArrayElement = b.element; w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; w.pBufferInfo = &buffers[*at]; writes.push_back(w);
+            w.descriptorType = p->bindings.entries[b.binding].dynamicOffset ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w.pBufferInfo = &buffers[*at]; writes.push_back(w);
         }
         for (const auto& a : snapshot->resources) if (!a) return fail(ErrorCode::InvalidArgument, "Missing resource element");
+        {
+            unsigned idx = 0;
+            for (const auto& e : p->bindings.entries) {
+                if (e.dynamicOffset) {
+                    const auto& bi = buffers[idx];
+                    snapshot->dynamicSlots.push_back({bi.offset, bi.range, snapshot->resources[idx]->desc.size, false});
+                }
+                idx += e.count;
+            }
+        }
         // No recording references/versions or descriptor budget are consumed by validation failures.
         record->uses.reserve(record->uses.size() + p->descriptorSize); record->snapshots.reserve(record->snapshots.size() + 1);
         if (p->setLayout) {
-            std::array<unsigned, 3> counts{};
-            for (const auto& e : p->bindings.entries) counts[isSampledTextureBinding(e.type) ? 0 : 1] += e.count;
-            counts[2] = static_cast<unsigned>(p->samplers.size());
+            std::array<unsigned, 4> counts{};
+            for (const auto& e : p->bindings.entries) {
+                const unsigned ci = isSampledTextureBinding(e.type) ? 0 : (e.dynamicOffset ? 2 : 1);
+                counts[ci] += e.count;
+            }
+            counts[3] = static_cast<unsigned>(p->samplers.size());
             std::vector<VkDescriptorPoolSize> sizes;
-            const VkDescriptorType types[]{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLER};
-            for (unsigned i = 0; i < 3; ++i) if (counts[i]) sizes.push_back({types[i], counts[i]});
+            const VkDescriptorType types[]{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_SAMPLER};
+            for (unsigned i = 0; i < 4; ++i) if (counts[i]) sizes.push_back({types[i], counts[i]});
             VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; pool.maxSets = 1; pool.poolSizeCount = static_cast<unsigned>(sizes.size()); pool.pPoolSizes = sizes.data();
             if (auto ok = owner->accept(vulkan::acquireOutput(snapshot->pool, owner->native->CreateDescriptorPool, owner->native->handle, &pool, nullptr), "vkCreateDescriptorPool"); !ok) return ok;
             VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; allocate.descriptorPool = snapshot->pool; allocate.descriptorSetCount = 1; allocate.pSetLayouts = &p->setLayout;
             if (auto ok = owner->accept(vulkan::acquireOutput(snapshot->set, owner->native->AllocateDescriptorSets, owner->native->handle, &allocate), "vkAllocateDescriptorSets"); !ok) return ok;
             for (auto& w : writes) w.dstSet = snapshot->set;
             owner->native->UpdateDescriptorSets(owner->native->handle, static_cast<unsigned>(writes.size()), writes.data(), 0, nullptr);
-            owner->native->CmdBindDescriptorSets(record->command, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &snapshot->set, 0, nullptr);
+            std::vector<std::uint32_t> initDynOffsets(snapshot->dynamicSlots.size(), 0u);
+            owner->native->CmdBindDescriptorSets(record->command, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &snapshot->set,
+                static_cast<std::uint32_t>(initDynOffsets.size()), initDynOffsets.empty() ? nullptr : initDynOffsets.data());
         }
         for (const auto& a : snapshot->resources) retain(a);
         record->descriptors += p->descriptorSize; record->selectedBindings = snapshot.get(); record->snapshots.push_back(std::move(snapshot)); return {};
@@ -2504,7 +2553,8 @@ struct VulkanCommands final : CommandList {
             buffers[*at] = {(*a)->buffer, b.offset, b.size};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstBinding = b.binding; w.dstArrayElement = b.element; w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; w.pBufferInfo = &buffers[*at];
+            w.descriptorType = p->bindings.entries[b.binding].dynamicOffset ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w.pBufferInfo = &buffers[*at];
             writes.push_back(w);
         }
         for (const auto& b : bindings.storageBuffers) {
@@ -2532,7 +2582,8 @@ struct VulkanCommands final : CommandList {
             buffers[*at] = {(*a)->buffer, b.offset, size};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstBinding = b.binding; w.dstArrayElement = b.element; w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &buffers[*at];
+            w.descriptorType = p->bindings.entries[b.binding].dynamicOffset ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = &buffers[*at];
             writes.push_back(w);
         }
         for (const auto& b : bindings.storageTextures) {
@@ -2568,24 +2619,37 @@ struct VulkanCommands final : CommandList {
 
         record->uses.reserve(record->uses.size() + p->descriptorSize);
         record->snapshots.reserve(record->snapshots.size() + 1);
+        {
+            unsigned idx = 0;
+            for (const auto& e : p->bindings.entries) {
+                if (e.dynamicOffset) {
+                    const auto& bi = buffers[idx];
+                    snapshot->dynamicSlots.push_back({bi.offset, bi.range, snapshot->resources[idx]->desc.size,
+                        e.type == BindingType::StorageBuffer});
+                }
+                idx += e.count;
+            }
+        }
         if (p->setLayout) {
-            std::array<unsigned, 5> counts{};
+            std::array<unsigned, 7> counts{};
             for (const auto& e : p->bindings.entries) {
                 const unsigned idx = isSampledTextureBinding(e.type) ? 0 :
-                                     e.type == BindingType::ConstantBuffer ? 1 :
-                                     e.type == BindingType::StorageBuffer ? 2 : 3;
+                                     e.type == BindingType::ConstantBuffer ? (e.dynamicOffset ? 4 : 1) :
+                                     e.type == BindingType::StorageBuffer ? (e.dynamicOffset ? 5 : 2) : 3;
                 counts[idx] += e.count;
             }
-            counts[4] = static_cast<unsigned>(p->samplers.size());
+            counts[6] = static_cast<unsigned>(p->samplers.size());
             std::vector<VkDescriptorPoolSize> sizes;
             const VkDescriptorType types[]{
                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
                 VK_DESCRIPTOR_TYPE_SAMPLER
             };
-            for (unsigned i = 0; i < 5; ++i) if (counts[i]) sizes.push_back({types[i], counts[i]});
+            for (unsigned i = 0; i < 7; ++i) if (counts[i]) sizes.push_back({types[i], counts[i]});
             VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             pool.maxSets = 1;
             pool.poolSizeCount = static_cast<unsigned>(sizes.size());
@@ -2598,7 +2662,9 @@ struct VulkanCommands final : CommandList {
             if (auto ok = owner->accept(vulkan::acquireOutput(snapshot->set, owner->native->AllocateDescriptorSets, owner->native->handle, &allocate), "vkAllocateDescriptorSets"); !ok) return ok;
             for (auto& w : writes) w.dstSet = snapshot->set;
             owner->native->UpdateDescriptorSets(owner->native->handle, static_cast<unsigned>(writes.size()), writes.data(), 0, nullptr);
-            owner->native->CmdBindDescriptorSets(record->command, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &snapshot->set, 0, nullptr);
+            std::vector<std::uint32_t> initDynOffsets(snapshot->dynamicSlots.size(), 0u);
+            owner->native->CmdBindDescriptorSets(record->command, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &snapshot->set,
+                static_cast<std::uint32_t>(initDynOffsets.size()), initDynOffsets.empty() ? nullptr : initDynOffsets.data());
         }
         for (std::size_t i = 0; i < snapshot->resources.size(); ++i) {
             retain(snapshot->resources[i], snapshot->expectedStates[i] == ResourceState::UnorderedAccess);
@@ -3919,7 +3985,11 @@ struct VulkanDevice final : Device {
         }
         std::vector<VkDescriptorSetLayoutBinding> resources;
         for (unsigned i = 0; i < resourceLayout.entries.size(); ++i) {
-            const auto& e = resourceLayout.entries[i]; resources.push_back({i, isSampledTextureBinding(e.type) ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, e.count, stages(e.visibility), nullptr});
+            const auto& e = resourceLayout.entries[i];
+            const VkDescriptorType dt = isSampledTextureBinding(e.type)
+                ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                : (e.dynamicOffset ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            resources.push_back({i, dt, e.count, stages(e.visibility), nullptr});
         }
         for (unsigned i = 0; i < p->samplers.size(); ++i) resources.push_back({32 + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, stages(resourceLayout.samplers[i].visibility), &p->samplers[i]});
         if (!resources.empty()) {
@@ -4141,8 +4211,8 @@ struct VulkanDevice final : Device {
             const auto& e = desc.bindingLayout.entries[i];
             const VkDescriptorType dtype =
                 isSampledTextureBinding(e.type) ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE :
-                e.type == BindingType::ConstantBuffer ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER :
-                e.type == BindingType::StorageBuffer ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+                e.type == BindingType::ConstantBuffer ? (e.dynamicOffset ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) :
+                e.type == BindingType::StorageBuffer ? (e.dynamicOffset ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) :
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             resources.push_back({i, dtype, e.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }

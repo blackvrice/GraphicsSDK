@@ -14,6 +14,7 @@ struct BindingLayoutEntry {
     BindingType type{BindingType::Texture2D};
     std::uint32_t slot{}, count{1}, space{};
     ShaderVisibility visibility{ShaderVisibility::Fragment};
+    bool dynamicOffset{}; // ConstantBuffer/StorageBuffer only (count==1); updated via CommandList::setDynamicOffsets.
     bool operator==(const BindingLayoutEntry&) const = default;
 };
 struct StaticSampler {

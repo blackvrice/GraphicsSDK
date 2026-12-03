@@ -1549,6 +1549,50 @@ struct DXCommands final : CommandList {
         }
         return {};
     }
+    Result<void> setDynamicOffsets(std::span<const std::uint32_t> offsets) override {
+        auto status = ready(!renderPass); if (!status) return status;
+        const auto& active = renderPass ? pipeline : computePipeline;
+        if (!active) return invalid("setDynamicOffsets requires an active pipeline");
+        const bool isBound = renderPass ? textureBound : computeBound;
+        const auto& bound = renderPass ? boundResources : boundComputeResources;
+        if (!isBound) return invalid("setDynamicOffsets requires a prior bindResources/bindComputeResources call");
+
+        struct TargetSlot { UINT rootParam; std::size_t snapIdx; bool isStorage; };
+        std::vector<TargetSlot> targets;
+        std::size_t snapIdx = 0;
+        for (UINT i = 0; i < active->bindings.entries.size(); ++i) {
+            const auto& e = active->bindings.entries[i];
+            if (e.dynamicOffset) {
+                targets.push_back({i, snapIdx, e.type == BindingType::StorageBuffer});
+            }
+            snapIdx += e.count;
+        }
+        if (targets.empty()) return invalid("Active pipeline declares no dynamicOffset entries");
+        if (offsets.size() != targets.size())
+            return invalid("setDynamicOffsets count must match pipeline dynamicOffset entries", ErrorCode::InvalidArgument);
+
+        for (std::size_t k = 0; k < targets.size(); ++k) {
+            const auto& res = bound[targets[k].snapIdx];
+            const std::uint64_t dynOff = offsets[k];
+            if (!res.buffer || (dynOff % 256u) != 0u ||
+                res.offset + res.size > res.buffer->desc.size ||
+                dynOff > res.buffer->desc.size - (res.offset + res.size)) {
+                return invalid("Dynamic buffer offset must be 256-byte aligned and within bound buffer size", ErrorCode::InvalidArgument);
+            }
+        }
+        for (std::size_t k = 0; k < targets.size(); ++k) {
+            const auto& res = bound[targets[k].snapIdx];
+            const D3D12_GPU_VIRTUAL_ADDRESS va = res.buffer->resource->GetGPUVirtualAddress() + res.offset + offsets[k];
+            if (renderPass) {
+                list->SetGraphicsRootConstantBufferView(targets[k].rootParam, va);
+            } else if (targets[k].isStorage) {
+                list->SetComputeRootUnorderedAccessView(targets[k].rootParam, va);
+            } else {
+                list->SetComputeRootConstantBufferView(targets[k].rootParam, va);
+            }
+        }
+        return {};
+    }
     Result<void> bindTexture(const TexturePtr& ptr) override {
         auto status = ready(); if (!status) return status;
         if (!pipeline || !pipeline->sampled) return invalid("bindTexture requires the legacy sampledTexture pipeline");
@@ -1625,6 +1669,11 @@ struct DXCommands final : CommandList {
         if(!snapshot.empty()) {ID3D12DescriptorHeap* heaps[]{descriptors.Get()};list->SetDescriptorHeaps(1,heaps);}
         UINT at=0;
         for(UINT i=0;i<pipeline->bindings.entries.size();++i) {
+            if (pipeline->bindings.entries[i].dynamicOffset) {
+                const auto& resource = snapshot[at++];
+                list->SetGraphicsRootConstantBufferView(i, resource.buffer->resource->GetGPUVirtualAddress() + resource.offset);
+                continue;
+            }
             list->SetGraphicsRootDescriptorTable(i,gpu);
             for(UINT element=0;element<pipeline->bindings.entries[i].count;++element) {
                 const auto& resource=snapshot[at++];
@@ -1985,6 +2034,13 @@ struct DXCommands final : CommandList {
         }
         UINT at = 0;
         for (UINT i = 0; i < computePipeline->bindings.entries.size(); ++i) {
+            if (computePipeline->bindings.entries[i].dynamicOffset) {
+                const auto& resource = snapshot[at++];
+                const auto va = resource.buffer->resource->GetGPUVirtualAddress() + resource.offset;
+                if (resource.isStorage) list->SetComputeRootUnorderedAccessView(i, va);
+                else list->SetComputeRootConstantBufferView(i, va);
+                continue;
+            }
             list->SetComputeRootDescriptorTable(i, gpu);
             for (UINT element = 0; element < computePipeline->bindings.entries[i].count; ++element) {
                 const auto& resource = snapshot[at++];
@@ -3277,7 +3333,13 @@ public:
         for(UINT i=0;i<ranges.size();++i) {
             const auto& entry=pipeline->bindings.entries[i];
             ranges[i]={isSampledTextureBinding(entry.type)?D3D12_DESCRIPTOR_RANGE_TYPE_SRV:D3D12_DESCRIPTOR_RANGE_TYPE_CBV,entry.count,entry.slot,entry.space,0};
-            parameters[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;parameters[i].DescriptorTable={1,&ranges[i]};parameters[i].ShaderVisibility=native(entry.visibility);
+            if (entry.dynamicOffset) {
+                parameters[i].ParameterType = entry.type == BindingType::ConstantBuffer ? D3D12_ROOT_PARAMETER_TYPE_CBV : D3D12_ROOT_PARAMETER_TYPE_UAV;
+                parameters[i].Descriptor = {entry.slot, entry.space};
+                parameters[i].ShaderVisibility = native(entry.visibility);
+            } else {
+                parameters[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;parameters[i].DescriptorTable={1,&ranges[i]};parameters[i].ShaderVisibility=native(entry.visibility);
+            }
         }
         if (pipeline->bindings.pushConstants.size > 0u) {
             D3D12_ROOT_PARAMETER pcParam{};
@@ -3499,9 +3561,15 @@ public:
                 entry.type == BindingType::ConstantBuffer ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
             ranges[i] = {rangeType, entry.count, entry.slot, entry.space, 0};
-            parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            parameters[i].DescriptorTable = {1, &ranges[i]};
-            parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            if (entry.dynamicOffset) {
+                parameters[i].ParameterType = entry.type == BindingType::ConstantBuffer ? D3D12_ROOT_PARAMETER_TYPE_CBV : D3D12_ROOT_PARAMETER_TYPE_UAV;
+                parameters[i].Descriptor = {entry.slot, entry.space};
+                parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            } else {
+                parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                parameters[i].DescriptorTable = {1, &ranges[i]};
+                parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            }
         }
         if (pipeline->bindings.pushConstants.size > 0u) {
             D3D12_ROOT_PARAMETER pcParam{};
@@ -3537,8 +3605,15 @@ public:
         };
         mixKey(desc.compute.bytes.data(), desc.compute.bytes.size());
         mixKey(binary->GetBufferPointer(), binary->GetBufferSize());
-        if (auto it = state->cachedPsoBlobs.find(psoKey); it != state->cachedPsoBlobs.end() && !it->second.empty()) {
-            pso.CachedPSO = {it->second.data(), it->second.size()};
+        std::vector<std::byte> cachedCopy;
+        {
+            std::scoped_lock lock(state->psoBlobMutex);
+            if (auto it = state->cachedPsoBlobs.find(psoKey); it != state->cachedPsoBlobs.end() && !it->second.empty()) {
+                cachedCopy = it->second;
+            }
+        }
+        if (!cachedCopy.empty()) {
+            pso.CachedPSO = {cachedCopy.data(), cachedCopy.size()};
             result = state->device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline->pso));
             if (FAILED(result)) {
                 pso.CachedPSO = {};
@@ -3551,6 +3626,7 @@ public:
         ComPtr<ID3DBlob> cachedBlob;
         if (SUCCEEDED(pipeline->pso->GetCachedBlob(&cachedBlob)) && cachedBlob && cachedBlob->GetBufferSize() > 0) {
             const auto* bp = static_cast<const std::byte*>(cachedBlob->GetBufferPointer());
+            std::scoped_lock lock(state->psoBlobMutex);
             state->cachedPsoBlobs[psoKey].assign(bp, bp + cachedBlob->GetBufferSize());
         }
         state->track(pipeline);

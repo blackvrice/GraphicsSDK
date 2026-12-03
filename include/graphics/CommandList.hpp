@@ -54,6 +54,12 @@ public:
         (void)offsetBytes; (void)data;
         return std::unexpected(Error{ErrorCode::Unsupported, "setPushConstants is unsupported on this backend"});
     }
+    // Updates dynamic byte offsets (each a multiple of 256) for entries with BindingLayoutEntry::dynamicOffset == true
+    // in ascending BindingLayout::entries order, without reallocating descriptor sets.
+    [[nodiscard]] virtual Result<void> setDynamicOffsets(std::span<const std::uint32_t> offsets) {
+        (void)offsets;
+        return std::unexpected(Error{ErrorCode::Unsupported, "setDynamicOffsets is unsupported on this backend"});
+    }
     // size=0 means the remaining bytes. Layout stride must match at draw time.
     [[nodiscard]] virtual Result<void> bindVertexBuffer(std::uint32_t slot, const BufferPtr&, std::uint32_t stride, std::uint64_t offset=0, std::uint64_t size=0) = 0;
     [[nodiscard]] virtual Result<void> bindIndexBuffer(const BufferPtr&, IndexFormat, std::uint64_t offset=0, std::uint64_t size=0) = 0;

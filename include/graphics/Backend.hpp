@@ -3,6 +3,11 @@
 #include <string_view>
 #include <vector>
 
+#define GFX_VERSION_MAJOR 0
+#define GFX_VERSION_MINOR 5
+#define GFX_VERSION_PATCH 0
+#define GFX_API_FREEZE_STAGE "0.5.0-freeze-draft"
+
 namespace gfx {
 [[nodiscard]] bool backendCompiled(Backend) noexcept;
 [[nodiscard]] std::string_view buildFingerprint() noexcept;

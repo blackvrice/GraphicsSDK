@@ -4038,6 +4038,44 @@
       ]
     },
     {
+      "id": "P9-SHD-07",
+      "phase": 9,
+      "group": "P9-SHD",
+      "title": "0.5.0 Dynamic Buffer Offset 및 1.0 API Freeze 초안 확정 (PUBLIC_API.md·버전 매크로·2GPU 검증)",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P9-SHD-05",
+        "P6-OPT-22"
+      ],
+      "work": "공개 API에 BindingLayoutEntry::dynamicOffset, CommandList::setDynamicOffsets, GFX_VERSION_MAJOR/MINOR/PATCH 및 GFX_API_FREEZE_STAGE 매크로를 추가하고 docs/PUBLIC_API.md 1.0 API Freeze 초안을 확정했다. D3D12(Root CBV/UAV, space1)와 Vulkan(VK_DESCRIPTOR_TYPE_*_DYNAMIC)에 구현하고 Windows 2GPU(D3D12 GBV·WARP·Vulkan 고정 VVL 1.3.290 0오류) 및 전체 회귀 CTest로 1회 바인딩 후 다중 동적 오프셋 드로우와 거부 원자성을 검증했다.",
+      "done_when": "CPU 계약·거부 원자성, docs/PUBLIC_API.md 확정, D3D12/Vulkan 2GPU+WARP+Validation 0오류 및 전체 회귀 CTest 통과.",
+      "evidence": [
+        "docs/PUBLIC_API.md",
+        "docs/V050_API_FREEZE_REPORT.md",
+        "tests/ApiFreeze050Tests.cpp"
+      ]
+    },
+    {
+      "id": "P9-SHD-08",
+      "phase": 9,
+      "group": "P9-SHD",
+      "title": "0.5.0 Dynamic Buffer Offset Linux Vulkan 및 macOS Metal 실기/CI 검증",
+      "status": "todo",
+      "gate": "followup",
+      "depends_on": [
+        "P9-SHD-07"
+      ],
+      "work": "P9-SHD-07의 BindingLayoutEntry::dynamicOffset 및 CommandList::setDynamicOffsets 구현을 Linux Vulkan과 macOS Metal(setVertexBufferOffset/setFragmentBufferOffset) 환경에서 실기/CI 검증한다.",
+      "done_when": "Linux Vulkan 및 macOS Metal에서 gfx_api_freeze_050_tests 통과.",
+      "requires": "Linux Vulkan 및 macOS Metal 실행 환경(CI 또는 실기)",
+      "evidence": [
+        "docs/PUBLIC_API.md",
+        "docs/V050_API_FREEZE_REPORT.md",
+        "tests/ApiFreeze050Tests.cpp"
+      ]
+    },
+    {
       "id": "P9-CMP-01",
       "phase": 9,
       "group": "P9-CMP",

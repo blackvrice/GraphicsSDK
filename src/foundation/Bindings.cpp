@@ -41,6 +41,7 @@ Result<void> validateBindingLayout(const BindingLayout& layout) {
         const bool isSampled = sampledTextureBinding(e.type);
         const bool validType = isSampled || e.type==BindingType::ConstantBuffer || storageBinding(e.type);
         if(!validType || !valid(e.visibility) || !e.count || e.space>=0xfffffff0u)return bad();
+        if(e.dynamicOffset && (e.count!=1u || (e.type!=BindingType::ConstantBuffer && e.type!=BindingType::StorageBuffer)))return bad();
         const auto limit = isSampled ? 128u : e.type==BindingType::ConstantBuffer ? 14u : 64u;
         if(e.slot>=limit || e.count>limit-e.slot || e.count>256-total)return bad();
         total+=e.count;
