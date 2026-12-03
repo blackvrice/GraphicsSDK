@@ -329,7 +329,7 @@ Result<std::vector<Candidate>> candidates(const std::shared_ptr<Instance>& insta
     X(CmdBindPipeline) X(CmdSetViewport) X(CmdSetScissor) X(CmdSetStencilReference) X(CmdPushConstants) X(CmdDraw) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdDispatch) X(CmdDispatchIndirect) \
     X(MapMemory) X(UnmapMemory) X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) \
     X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdCopyBuffer) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(GetFenceStatus) X(WaitForFences) X(CreateSemaphore) X(DestroySemaphore)
+    X(CmdCopyBuffer) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(ResetFences) X(GetFenceStatus) X(WaitForFences) X(CreateSemaphore) X(DestroySemaphore)
 struct NativeDevice {
     std::shared_ptr<Instance> instance;
     VkDevice handle{};
@@ -508,13 +508,15 @@ bool currentBackbuffer(const Allocation& a) {
         !s.surface->lost && surfaceWindowReady(*s.surface);
 }
 struct Use { std::shared_ptr<Allocation> allocation; std::uint64_t version; ResourceState shadow; bool imageInitialized, contentsInitialized, mutated{}, aliasedPending{}; };
+struct State;
 struct NativePass {
     std::shared_ptr<NativeDevice> native;
     VkRenderPass pass{};
     VkFramebuffer framebuffer{};
+    bool ownsPass{true};
     ~NativePass() {
         if (framebuffer) native->DestroyFramebuffer(native->handle, framebuffer, nullptr);
-        if (pass) native->DestroyRenderPass(native->handle, pass, nullptr);
+        if (ownsPass && pass) native->DestroyRenderPass(native->handle, pass, nullptr);
     }
 };
 struct NativePipeline {
@@ -612,6 +614,7 @@ struct NativeCommandPool {
 };
 struct Recording {
     std::shared_ptr<NativeDevice> native;
+    std::weak_ptr<State> ownerState;
     std::shared_ptr<NativeCommandPool> sharedPool;
     std::shared_ptr<NativeQueryPool> sharedQueries;
     QueueType qType{QueueType::Graphics};
@@ -652,14 +655,7 @@ struct Recording {
     bool scopesResolved{};
     std::optional<std::vector<TimestampScopeResult>> cachedScopeResults;
     VkQueryPool queryHandle() const { return sharedQueries ? sharedQueries->handle : queries; }
-    void release() {
-        if (pool) native->DestroyCommandPool(native->handle, pool, nullptr);
-        if (queries) native->DestroyQueryPool(native->handle, queries, nullptr);
-        queries = {}; timestampWritten = {}; timestampsResolved = timestampStartFirst = false; timestampResult.reset();
-        scopes.clear(); openScopeStack.clear(); nextScopeSlot = 0; scopesResolved = false; cachedScopeResults.reset();
-        pool = {}; command = {}; sharedQueries.reset(); sharedPool.reset();
-        selectedBindings = {}; selectedComputeBindings = {}; snapshots.clear(); descriptors = 0; selectedPipeline.reset(); selectedComputePipeline.reset(); pipelines.clear(); vertices = {}; indices = {}; passColors.clear(); passes.clear(); textureViews.clear(); uses.clear(); open = ended = inPass = false;
-    }
+    void release();
     ~Recording() { release(); }
 };
 struct Pending {
@@ -676,6 +672,8 @@ struct QueueSlot {
     std::uint64_t last{};
     std::atomic<std::uint64_t> completed{0};
     std::list<Pending> pending;
+    std::vector<std::pair<VkCommandPool, VkCommandBuffer>> freeCommandPools;
+    std::vector<VkQueryPool> freeQueryPools;
 };
 struct State {
     std::shared_ptr<NativeDevice> native;
@@ -704,7 +702,12 @@ struct State {
     std::uint64_t id{detail::allocateDeviceGeneration()};
     std::shared_ptr<detail::ProfilingTracker> profiler;
     std::atomic<bool> retired{false}, lost{false};
+    bool allowConcurrentResourceCreation{false};
     std::mutex recordingsMutex;
+    std::mutex resourceMutex;
+    std::mutex poolMutex;
+    std::vector<VkFence> freeFences;
+    std::unordered_map<std::string, VkRenderPass> renderPassCache;
     std::vector<std::weak_ptr<Allocation>> allocations;
     std::vector<std::weak_ptr<NativeMemoryHeap>> memoryHeaps;
     std::vector<std::weak_ptr<NativeTextureView>> imageViews;
@@ -724,10 +727,134 @@ struct State {
         if (std::this_thread::get_id() != thread) return fail(ErrorCode::InvalidState, "Vulkan operations require the creating thread");
         return checkAliveForWorker();
     }
+    Result<void> checkResourceCreation() const {
+        return allowConcurrentResourceCreation ? checkAliveForWorker() : check();
+    }
     Result<void> accept(VkResult r, const char* operation) {
         if (r == VK_ERROR_DEVICE_LOST) lost.store(true, std::memory_order_release);
         if (r != VK_SUCCESS) return nativeError(r, operation);
         return {};
+    }
+    VkResult acquireFence(VkFence& out) {
+        {
+            std::scoped_lock lock(poolMutex);
+            if (!freeFences.empty()) {
+                out = freeFences.back();
+                freeFences.pop_back();
+                return native->ResetFences(native->handle, 1, &out);
+            }
+        }
+        VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        return vulkan::acquireOutput(out, native->CreateFence, native->handle, &info, nullptr);
+    }
+    void recycleFence(VkFence fence) {
+        if (!fence) return;
+        std::scoped_lock lock(poolMutex);
+        if (!retired.load(std::memory_order_acquire) && !lost.load(std::memory_order_acquire) && freeFences.size() < 32u) {
+            freeFences.push_back(fence);
+            return;
+        }
+        native->DestroyFence(native->handle, fence, nullptr);
+    }
+    Result<std::pair<VkCommandPool, VkCommandBuffer>> acquireCommandPool(QueueType qType) {
+        auto& qSlot = queues[queueIndex(qType)];
+        {
+            std::scoped_lock lock(poolMutex);
+            if (!qSlot.freeCommandPools.empty()) {
+                auto entry = qSlot.freeCommandPools.back();
+                qSlot.freeCommandPools.pop_back();
+                if (auto ok = accept(native->ResetCommandPool(native->handle, entry.first, 0), "vkResetCommandPool"); !ok) {
+                    native->DestroyCommandPool(native->handle, entry.first, nullptr);
+                    return std::unexpected(ok.error());
+                }
+                return entry;
+            }
+        }
+        VkCommandPool pool{};
+        VkCommandBuffer cmd{};
+        VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        info.queueFamilyIndex = qSlot.family;
+        info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        if (auto ok = accept(vulkan::acquireOutput(pool, native->CreateCommandPool, native->handle, &info, nullptr), "vkCreateCommandPool"); !ok)
+            return std::unexpected(ok.error());
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        if (auto ok = accept(vulkan::acquireOutput(cmd, native->AllocateCommandBuffers, native->handle, &allocate), "vkAllocateCommandBuffers"); !ok) {
+            native->DestroyCommandPool(native->handle, pool, nullptr);
+            return std::unexpected(ok.error());
+        }
+        return std::make_pair(pool, cmd);
+    }
+    void recycleCommandPool(QueueType qType, VkCommandPool pool, VkCommandBuffer cmd) {
+        if (!pool) return;
+        std::scoped_lock lock(poolMutex);
+        auto& qSlot = queues[queueIndex(qType)];
+        if (!retired.load(std::memory_order_acquire) && !lost.load(std::memory_order_acquire) && qSlot.freeCommandPools.size() < 16u) {
+            qSlot.freeCommandPools.emplace_back(pool, cmd);
+            return;
+        }
+        native->DestroyCommandPool(native->handle, pool, nullptr);
+    }
+    Result<VkQueryPool> acquireQueryPool(QueueType qType, std::uint32_t queryCount) {
+        auto& qSlot = queues[queueIndex(qType)];
+        {
+            std::scoped_lock lock(poolMutex);
+            if (!qSlot.freeQueryPools.empty()) {
+                VkQueryPool qp = qSlot.freeQueryPools.back();
+                qSlot.freeQueryPools.pop_back();
+                return qp;
+            }
+        }
+        VkQueryPool qp{};
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = queryCount;
+        if (auto ok = accept(vulkan::acquireOutput(qp, native->CreateQueryPool, native->handle, &info, nullptr), "vkCreateQueryPool"); !ok)
+            return std::unexpected(ok.error());
+        return qp;
+    }
+    void recycleQueryPool(QueueType qType, VkQueryPool qp) {
+        if (!qp) return;
+        std::scoped_lock lock(poolMutex);
+        auto& qSlot = queues[queueIndex(qType)];
+        if (!retired.load(std::memory_order_acquire) && !lost.load(std::memory_order_acquire) && qSlot.freeQueryPools.size() < 16u) {
+            qSlot.freeQueryPools.push_back(qp);
+            return;
+        }
+        native->DestroyQueryPool(native->handle, qp, nullptr);
+    }
+    Result<std::pair<VkRenderPass, bool>> getOrCreateRenderPass(
+        const std::vector<VkAttachmentDescription>& attachments, bool hasDepth,
+        const VkRenderPassCreateInfo& info) {
+        std::string key;
+        key.resize(1 + attachments.size() * sizeof(VkAttachmentDescription));
+        key[0] = hasDepth ? '\1' : '\0';
+        if (!attachments.empty()) {
+            std::memcpy(key.data() + 1, attachments.data(), attachments.size() * sizeof(VkAttachmentDescription));
+        }
+        {
+            std::scoped_lock lock(poolMutex);
+            if (const auto it = renderPassCache.find(key); it != renderPassCache.end()) {
+                return std::make_pair(it->second, false);
+            }
+        }
+        VkRenderPass created{};
+        if (auto ok = accept(vulkan::acquireOutput(created, native->CreateRenderPass, native->handle, &info, nullptr), "vkCreateRenderPass"); !ok)
+            return std::unexpected(ok.error());
+        {
+            std::scoped_lock lock(poolMutex);
+            if (!retired.load(std::memory_order_acquire) && renderPassCache.size() < 64u) {
+                auto [it, inserted] = renderPassCache.emplace(std::move(key), created);
+                if (!inserted) {
+                    native->DestroyRenderPass(native->handle, created, nullptr);
+                    return std::make_pair(it->second, false);
+                }
+                return std::make_pair(created, false);
+            }
+        }
+        return std::make_pair(created, true);
     }
     Result<void> pollQueue(QueueType qType) {
         if (auto ok = check(); !ok) return ok;
@@ -738,7 +865,7 @@ struct State {
             if (r == VK_NOT_READY) break;
             if (auto ok = accept(r, "vkGetFenceStatus"); !ok) return ok;
             q.completed.store(first.serial, std::memory_order_release);
-            native->DestroyFence(native->handle, first.fence, nullptr); q.pending.pop_front();
+            recycleFence(first.fence); q.pending.pop_front();
         }
         return {};
     }
@@ -751,6 +878,7 @@ struct State {
     void retire() {
         if (retired.load(std::memory_order_acquire) || !native) return;
         // The device is the lifetime boundary; public children remain inert descriptions.
+        retired.store(true, std::memory_order_release);
         native->DeviceWaitIdle(native->handle);
         for (auto& q : queues) {
             for (auto& p : q.pending) native->DestroyFence(native->handle, p.fence, nullptr);
@@ -761,21 +889,53 @@ struct State {
             for (auto& weak : recordings) if (auto value = weak.lock()) value->release();
             recordings.clear();
         }
-        for (auto& weak : commandPools) if (auto value = weak.lock()) value->release();
-        for (auto& weak : queryPools) if (auto value = weak.lock()) value->release();
-        for (auto& weak : pipelines) if (auto value = weak.lock()) value->release();
-        for (auto& weak : imageViews) if (auto value = weak.lock()) value->release();
-        for (auto& weak : allocations) if (auto value = weak.lock()) value->release();
-        for (auto& weak : memoryHeaps) if (auto value = weak.lock()) value->release();
-        for (auto& weak : swapchains) if (auto value = weak.lock()) value->release();
-        for (auto& weak : timelineSemaphores) if (auto value = weak.lock()) value->release();
-        swapchains.clear();
-        timelineSemaphores.clear();
-        commandPools.clear(); queryPools.clear(); pipelines.clear(); imageViews.clear(); allocations.clear(); memoryHeaps.clear(); objects.clear();
-        native->release(); retired.store(true, std::memory_order_release);
+        {
+            // VVL 계약: 모든 Recording의 Framebuffer를 먼저 파괴한 뒤 캐시된 RenderPass와 풀 자원을 정리한다.
+            std::scoped_lock lock(poolMutex);
+            for (auto& [k, rp] : renderPassCache) native->DestroyRenderPass(native->handle, rp, nullptr);
+            renderPassCache.clear();
+            for (VkFence f : freeFences) native->DestroyFence(native->handle, f, nullptr);
+            freeFences.clear();
+            for (auto& q : queues) {
+                for (auto& [cp, cb] : q.freeCommandPools) native->DestroyCommandPool(native->handle, cp, nullptr);
+                q.freeCommandPools.clear();
+                for (VkQueryPool qp : q.freeQueryPools) native->DestroyQueryPool(native->handle, qp, nullptr);
+                q.freeQueryPools.clear();
+            }
+        }
+        {
+            std::scoped_lock lock(resourceMutex);
+            for (auto& weak : commandPools) if (auto value = weak.lock()) value->release();
+            for (auto& weak : queryPools) if (auto value = weak.lock()) value->release();
+            for (auto& weak : pipelines) if (auto value = weak.lock()) value->release();
+            for (auto& weak : imageViews) if (auto value = weak.lock()) value->release();
+            for (auto& weak : allocations) if (auto value = weak.lock()) value->release();
+            for (auto& weak : memoryHeaps) if (auto value = weak.lock()) value->release();
+            for (auto& weak : swapchains) if (auto value = weak.lock()) value->release();
+            for (auto& weak : timelineSemaphores) if (auto value = weak.lock()) value->release();
+            swapchains.clear();
+            timelineSemaphores.clear();
+            commandPools.clear(); queryPools.clear(); pipelines.clear(); imageViews.clear(); allocations.clear(); memoryHeaps.clear(); objects.clear();
+        }
+        native->release();
     }
     ~State() { retire(); }
 };
+inline void Recording::release() {
+    auto owner = ownerState.lock();
+    if (pool) {
+        if (owner) owner->recycleCommandPool(qType, pool, command);
+        else native->DestroyCommandPool(native->handle, pool, nullptr);
+    }
+    if (queries) {
+        if (owner) owner->recycleQueryPool(qType, queries);
+        else native->DestroyQueryPool(native->handle, queries, nullptr);
+    }
+    queries = {}; timestampWritten = {}; timestampsResolved = timestampStartFirst = false; timestampResult.reset();
+    scopes.clear(); openScopeStack.clear(); nextScopeSlot = 0; scopesResolved = false; cachedScopeResults.reset();
+    pool = {}; command = {}; sharedQueries.reset(); sharedPool.reset();
+    selectedBindings = {}; selectedComputeBindings = {}; snapshots.clear(); descriptors = 0; selectedPipeline.reset(); selectedComputePipeline.reset(); pipelines.clear(); vertices = {}; indices = {}; passColors.clear(); passes.clear(); textureViews.clear(); uses.clear(); open = ended = inPass = false;
+}
 struct VulkanTimelineFence final : TimelineFence {
     std::shared_ptr<State> owner;
     std::shared_ptr<NativeTimelineSemaphore> sem;
@@ -1290,18 +1450,17 @@ struct VulkanCommands final : CommandList {
         }
         if (auto ok = owner->pollQueue(qType); !ok) return ok;
         if (record && (record->open || record->submitted > qSlot.completed.load(std::memory_order_acquire))) return fail(ErrorCode::InvalidState, "Command list open or in flight");
-        auto next = std::make_shared<Recording>(); next->native = owner->native; next->qType = qType;
-        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex = qSlot.family;
-        if (auto ok = owner->accept(vulkan::acquireOutput(next->pool, owner->native->CreateCommandPool, owner->native->handle, &pool, nullptr), "vkCreateCommandPool"); !ok) return ok;
-        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        allocate.commandPool = next->pool; allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocate.commandBufferCount = 1;
-        if (auto ok = owner->accept(vulkan::acquireOutput(next->command, owner->native->AllocateCommandBuffers, owner->native->handle, &allocate), "vkAllocateCommandBuffers"); !ok) return ok;
+        auto next = std::make_shared<Recording>(); next->native = owner->native; next->ownerState = owner; next->qType = qType;
+        auto pooled = owner->acquireCommandPool(qType);
+        if (!pooled) return std::unexpected(pooled.error());
+        next->pool = pooled->first; next->command = pooled->second;
         VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; start.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (auto ok = owner->accept(owner->native->BeginCommandBuffer(next->command, &start), "vkBeginCommandBuffer"); !ok) return ok;
         if (qType != QueueType::Copy && vulkan::timestampSupported(qSlot.timestampBits, owner->limits.timestampPeriod)) {
             constexpr std::uint32_t kTotalQueries = 2u + kMaxTimestampScopesPerCommandList * 2u;
-            VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; queries.queryType = VK_QUERY_TYPE_TIMESTAMP; queries.queryCount = kTotalQueries;
-            if (auto ok = owner->accept(vulkan::acquireOutput(next->queries, owner->native->CreateQueryPool, owner->native->handle, &queries, nullptr), "vkCreateQueryPool"); !ok) return ok;
+            auto qp = owner->acquireQueryPool(qType, kTotalQueries);
+            if (!qp) return std::unexpected(qp.error());
+            next->queries = *qp;
             owner->native->CmdResetQueryPool(next->command, next->queries, 0, kTotalQueries);
         }
         next->open = true;
@@ -1849,7 +2008,10 @@ struct VulkanCommands final : CommandList {
         VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         info.attachmentCount = static_cast<std::uint32_t>(attachments.size()); info.pAttachments = attachments.data();
         info.subpassCount = 1; info.pSubpasses = &subpass; info.dependencyCount = 2; info.pDependencies = dependencies.data();
-        if (auto ok = owner->accept(vulkan::acquireOutput(pass->pass, owner->native->CreateRenderPass, owner->native->handle, &info, nullptr), "vkCreateRenderPass"); !ok) return ok;
+        auto cachedPass = owner->getOrCreateRenderPass(attachments, hasDepth, info);
+        if (!cachedPass) return std::unexpected(cachedPass.error());
+        pass->pass = cachedPass->first;
+        pass->ownsPass = cachedPass->second;
         const auto desc = colors.front()->textureDesc;
         const std::uint32_t firstMip = !description.colors.empty()
             ? (description.colors.front().view ? description.colors.front().view->description().baseMipLevel : 0u)
@@ -2871,8 +3033,7 @@ struct VulkanQueue final : CommandQueue {
         // Allocate the retention node before native submission; no throwing work follows success.
         auto& pending = qSlot.pending.emplace_back(Pending{
             {}, qSlot.last + 1, std::move(records), std::move(retainedTimelines), signaledTimelines});
-        VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        auto r = vulkan::acquireOutput(pending.fence, owner->native->CreateFence, owner->native->handle, &fence, nullptr);
+        auto r = owner->acquireFence(pending.fence);
         if (r != VK_SUCCESS) {
             qSlot.pending.pop_back();
             auto status = owner->accept(r, "vkCreateFence");
@@ -2977,6 +3138,9 @@ struct VulkanDevice final : Device {
     const DeviceCaps& caps() const override { return capabilities; }
     Result<FormatSupport> queryFormatSupport(Format format) override {
         if (auto ok = owner->check(); !ok) return std::unexpected(ok.error());
+        return queryFormatSupportUnchecked(format);
+    }
+    Result<FormatSupport> queryFormatSupportUnchecked(Format format) const {
         const auto blockInfo = queryFormatBlockInfo(format);
         const VkFormat vkFormat = textureFormat(format);
         if (!blockInfo || vkFormat == VK_FORMAT_UNDEFINED) {
@@ -3029,17 +3193,20 @@ struct VulkanDevice final : Device {
     Result<ResourceStatistics> resourceStatistics() override {
         if (auto ok = owner->poll(); !ok) return std::unexpected(ok.error());
         ResourceStatistics result;
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
-        std::erase_if(owner->allocations, [](auto& w) { return w.expired(); });
-        std::erase_if(owner->memoryHeaps, [](auto& w) { return w.expired(); });
         {
-            std::scoped_lock recLock(owner->recordingsMutex);
-            std::erase_if(owner->recordings, [](auto& w) { return w.expired(); });
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
+            std::erase_if(owner->allocations, [](auto& w) { return w.expired(); });
+            std::erase_if(owner->memoryHeaps, [](auto& w) { return w.expired(); });
+            {
+                std::scoped_lock recLock(owner->recordingsMutex);
+                std::erase_if(owner->recordings, [](auto& w) { return w.expired(); });
+            }
+            std::erase_if(owner->pipelines, [](auto& w) { return w.expired(); });
+            result.trackedObjects = owner->objects.size();
+            for (auto& w : owner->allocations) if (auto a = w.lock(); a && !a->heap) { ++result.uniqueResources; result.resourceAllocationBytes += a->bytes; }
+            for (auto& w : owner->memoryHeaps) if (auto h = w.lock()) { ++result.uniqueResources; result.resourceAllocationBytes += h->desc.size; }
         }
-        std::erase_if(owner->pipelines, [](auto& w) { return w.expired(); });
-        result.trackedObjects = owner->objects.size();
-        for (auto& w : owner->allocations) if (auto a = w.lock(); a && !a->heap) { ++result.uniqueResources; result.resourceAllocationBytes += a->bytes; }
-        for (auto& w : owner->memoryHeaps) if (auto h = w.lock()) { ++result.uniqueResources; result.resourceAllocationBytes += h->desc.size; }
         for (const auto& q : owner->queues) {
             result.pendingSubmissions += q.pending.size();
             for (const auto& p : q.pending) {
@@ -3113,7 +3280,7 @@ struct VulkanDevice final : Device {
         return {};
     }
     Result<BufferPtr> createBuffer(BufferDesc desc) override {
-        if (auto ok = owner->check(); !ok) return std::unexpected(ok.error());
+        if (auto ok = owner->checkResourceCreation(); !ok) return std::unexpected(ok.error());
         if (!desc.size || desc.size > SIZE_MAX || desc.size > (1ull << 40) || (desc.memory != Memory::Device && desc.memory != Memory::Upload && desc.memory != Memory::Readback) ||
             (desc.storage && desc.memory != Memory::Device))
             return fail(ErrorCode::InvalidArgument, "Invalid Vulkan buffer description");
@@ -3166,12 +3333,16 @@ struct VulkanDevice final : Device {
         if (auto ok = owner->accept(vulkan::acquireOutput(a->memory, owner->native->AllocateMemory, owner->native->handle, &allocate, nullptr), "vkAllocateMemory"); !ok) return std::unexpected(ok.error());
         if (auto ok = owner->accept(owner->native->BindBufferMemory(owner->native->handle, a->buffer, a->memory, 0), "vkBindBufferMemory"); !ok) return std::unexpected(ok.error());
         auto value = std::make_shared<VulkanBuffer>(); value->owner = owner; value->allocation = a; value->token = std::make_shared<int>();
-        std::erase_if(owner->allocations, [](auto& w) { return w.expired(); });
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
-        owner->allocations.push_back(a); owner->objects.push_back(value->token); return BufferPtr(value);
+        {
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->allocations, [](auto& w) { return w.expired(); });
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
+            owner->allocations.push_back(a); owner->objects.push_back(value->token);
+        }
+        return BufferPtr(value);
     }
     Result<TexturePtr> createTexture(TextureDesc desc) override {
-        if (auto ok = owner->check(); !ok) return std::unexpected(ok.error());
+        if (auto ok = owner->checkResourceCreation(); !ok) return std::unexpected(ok.error());
         if (auto ok = validateTextureDescription(desc); !ok) return std::unexpected(ok.error());
         if (desc.shared && !owner->native->externalMemoryWin32) {
             return fail(ErrorCode::Unsupported, "Vulkan external memory interop extension is unavailable");
@@ -3276,9 +3447,13 @@ struct VulkanDevice final : Device {
             if (auto ok = owner->accept(vulkan::acquireOutput(a->attachmentView, owner->native->CreateImageView, owner->native->handle, &attView, nullptr), "vkCreateImageView attachment"); !ok) return std::unexpected(ok.error());
         }
         auto value = std::make_shared<VulkanTexture>(); value->owner = owner; value->allocation = a; value->token = std::make_shared<int>();
-        std::erase_if(owner->allocations, [](auto& w) { return w.expired(); });
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
-        owner->allocations.push_back(a); owner->objects.push_back(value->token); return TexturePtr(value);
+        {
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->allocations, [](auto& w) { return w.expired(); });
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
+            owner->allocations.push_back(a); owner->objects.push_back(value->token);
+        }
+        return TexturePtr(value);
     }
     VkBufferCreateInfo buildBufferCreateInfo(const BufferDesc& desc) const {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -3659,7 +3834,7 @@ struct VulkanDevice final : Device {
         return TextureViewPtr(value);
     }
     Result<PipelinePtr> createGraphicsPipeline(const GraphicsPipelineDesc& desc) override {
-        if (auto ok = owner->check(); !ok) return std::unexpected(ok.error());
+        if (auto ok = owner->checkResourceCreation(); !ok) return std::unexpected(ok.error());
         const auto targets = desc.renderTargets.value_or(RenderTargetLayout{{desc.colorFormat}, {}});
         const bool hasFragment = !desc.fragment.bytes.empty();
         if (desc.vertex.format != ShaderFormat::SPIRV || (hasFragment && desc.fragment.format != ShaderFormat::SPIRV))
@@ -3667,13 +3842,13 @@ struct VulkanDevice final : Device {
         if (auto ok = validateRenderTargets(targets, desc.depthState); !ok) return std::unexpected(ok.error());
         if (targets.sampleCount > 1u) {
             for (const auto colorFormat : targets.colors) {
-                auto support = queryFormatSupport(colorFormat);
+                auto support = queryFormatSupportUnchecked(colorFormat);
                 if (!support) return std::unexpected(support.error());
                 if ((support->sampleCounts & targets.sampleCount) == 0u)
                     return fail(ErrorCode::Unsupported, "Adapter does not support pipeline color MSAA sample count");
             }
             if (targets.depth) {
-                auto support = queryFormatSupport(*targets.depth);
+                auto support = queryFormatSupportUnchecked(*targets.depth);
                 if (!support) return std::unexpected(support.error());
                 if ((support->sampleCounts & targets.sampleCount) == 0u)
                     return fail(ErrorCode::Unsupported, "Adapter does not support pipeline depth MSAA sample count");
@@ -3899,11 +4074,15 @@ struct VulkanDevice final : Device {
         }
         if (auto ok = owner->accept(owner->native->CreateGraphicsPipelines(owner->native->handle, owner->native->pipelineCache, 1, &info, nullptr, &p->pipeline), "vkCreateGraphicsPipelines"); !ok) return std::unexpected(ok.error());
         auto value = std::make_shared<VulkanPipeline>(); value->owner = owner; value->native = p; value->token = std::make_shared<int>();
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); }); std::erase_if(owner->pipelines, [](auto& w) { return w.expired(); });
-        owner->pipelines.push_back(p); owner->objects.push_back(value->token); return PipelinePtr(value);
+        {
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); }); std::erase_if(owner->pipelines, [](auto& w) { return w.expired(); });
+            owner->pipelines.push_back(p); owner->objects.push_back(value->token);
+        }
+        return PipelinePtr(value);
     }
     Result<PipelinePtr> createComputePipeline(const ComputePipelineDesc& desc) override {
-        if (auto ok = owner->check(); !ok) return std::unexpected(ok.error());
+        if (auto ok = owner->checkResourceCreation(); !ok) return std::unexpected(ok.error());
         if (desc.compute.format != ShaderFormat::SPIRV) return fail(ErrorCode::Unsupported, "Vulkan requires explicit SPIRV shader format");
         if (desc.compute.stage != ShaderStage::Compute || desc.compute.bytes.empty() ||
             !desc.threadgroupSizeX || !desc.threadgroupSizeY || !desc.threadgroupSizeZ) {
@@ -4021,10 +4200,13 @@ struct VulkanDevice final : Device {
         value->owner = owner;
         value->native = p;
         value->token = std::make_shared<int>();
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
-        std::erase_if(owner->pipelines, [](auto& w) { return w.expired(); });
-        owner->pipelines.push_back(p);
-        owner->objects.push_back(value->token);
+        {
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
+            std::erase_if(owner->pipelines, [](auto& w) { return w.expired(); });
+            owner->pipelines.push_back(p);
+            owner->objects.push_back(value->token);
+        }
         return PipelinePtr(value);
     }
     Result<PipelinePtr> createMeshPipeline(const MeshPipelineDesc& desc) override {
@@ -4056,8 +4238,11 @@ struct VulkanDevice final : Device {
         value->owner = owner;
         value->qType = type;
         value->token = std::make_shared<int>();
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
-        owner->objects.push_back(value->token);
+        {
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
+            owner->objects.push_back(value->token);
+        }
         return std::unique_ptr<CommandList>(std::move(value));
     }
     Result<std::unique_ptr<CommandPool>> createCommandPool() override {
@@ -4079,10 +4264,13 @@ struct VulkanDevice final : Device {
         value->owner = owner;
         value->pool = poolState;
         value->token = std::make_shared<int>();
-        std::erase_if(owner->commandPools, [](auto& w) { return w.expired(); });
-        std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
-        owner->commandPools.push_back(poolState);
-        owner->objects.push_back(value->token);
+        {
+            std::scoped_lock resLock(owner->resourceMutex);
+            std::erase_if(owner->commandPools, [](auto& w) { return w.expired(); });
+            std::erase_if(owner->objects, [](auto& w) { return w.expired(); });
+            owner->commandPools.push_back(poolState);
+            owner->objects.push_back(value->token);
+        }
         return std::unique_ptr<CommandPool>(std::move(value));
     }
     Result<TimelineFencePtr> createTimelineFence(std::uint64_t initialValue) override {
@@ -4748,6 +4936,7 @@ Result<std::unique_ptr<Device>> createVulkanDevice(DeviceDesc desc) {
     if (!owner->id) return fail(ErrorCode::InvalidState, "Device generation sequence exhausted");
     owner->memory = selected->memory;
     owner->family = selected->family;
+    owner->allowConcurrentResourceCreation = desc.allowConcurrentResourceCreation;
     owner->uniqueFamilies = std::move(uniqueFamilies);
     owner->timestampBits = selected->timestampBits[0];
     for (std::size_t i = 0; i < 3; ++i) {

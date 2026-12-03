@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.25)
+project(GraphicsSDKVulkanOptCandidates LANGUAGES CXX)
+
+enable_testing()
+set(GFX_VULKAN_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/../../.deps/Vulkan-Headers/include" CACHE PATH "Path to Vulkan headers")
+
+add_executable(vulkan_opt_candidates VulkanOptCandidatesTests.cpp)
+target_include_directories(vulkan_opt_candidates PRIVATE "${GFX_VULKAN_HEADERS}")
+target_compile_features(vulkan_opt_candidates PRIVATE cxx_std_23)
+set_target_properties(vulkan_opt_candidates PROPERTIES CXX_EXTENSIONS OFF)
+if(MSVC)
+  target_compile_options(vulkan_opt_candidates PRIVATE /W4 /permissive- /EHsc /utf-8)
+else()
+  target_compile_options(vulkan_opt_candidates PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vulkan_opt_candidates COMMAND vulkan_opt_candidates)

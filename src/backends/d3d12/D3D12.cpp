@@ -454,8 +454,10 @@ struct State {
     std::atomic<HRESULT> lostReason{S_OK};
     std::atomic<bool> retired{false};
     bool recoverySucceeded{};
+    std::mutex childrenMutex;
     std::vector<std::weak_ptr<Retirable>> children;
     unsigned registrations{};
+    std::mutex psoBlobMutex;
     std::mutex indirectSigMutex;
     std::unordered_map<std::uint64_t, ComPtr<ID3D12CommandSignature>> indirectSignatures;
     Result<ComPtr<ID3D12CommandSignature>> indirectSignature(std::uint32_t kind, UINT stride) {
@@ -492,6 +494,7 @@ struct State {
         return failed(code,std::move(operation));
     }
     void track(const std::shared_ptr<Retirable>& object) {
+        std::scoped_lock lock(childrenMutex);
         if(++registrations%256==0)std::erase_if(children,[](const auto& child){return child.expired();});
         children.push_back(object);
     }
@@ -499,13 +502,17 @@ struct State {
         // Lock the entire snapshot before releasing native references. Releasing one child can
         // otherwise destroy another wrapper. Weak registration does not create a State cycle.
         std::vector<std::shared_ptr<Retirable>> live;
-        for(auto& child:children)if(auto object=child.lock())live.push_back(std::move(object));
+        {
+            std::scoped_lock lock(childrenMutex);
+            for(auto& child:children)if(auto object=child.lock())live.push_back(std::move(object));
+            children.clear();
+        }
         retired.store(true, std::memory_order_release);
         detachMessages();
         for(auto& child:live)child->releaseNative();
         { std::scoped_lock lock(indirectSigMutex); indirectSignatures.clear(); }
         for(auto& q:queues){q.pending.clear();q.queue.Reset();q.fence.Reset();q.waiter.reset();}
-        children.clear();info.Reset();device.Reset();factory.Reset();
+        info.Reset();device.Reset();factory.Reset();
     }
     Result<void> check() {
         if (thread != std::this_thread::get_id()) return invalid("Device operations must run on the creating thread");
@@ -514,13 +521,20 @@ struct State {
         if (FAILED(status)) {lostReason.store(status, std::memory_order_release);return loss();}
         return {};
     }
+    Result<void> checkForResourceCreation() {
+        if (!description.allowConcurrentResourceCreation) return check();
+        if (auto ok = checkAliveForWorker(); !ok) return ok;
+        HRESULT status = device->GetDeviceRemovedReason();
+        if (FAILED(status)) { lostReason.store(status, std::memory_order_release); return loss(); }
+        return {};
+    }
     Result<std::uint64_t> completed(QueueType qType = QueueType::Graphics) {
         auto status = check(); if (!status) return std::unexpected(status.error());
         auto& q = queues[queueIndex(qType)];
         auto value = q.fence->GetCompletedValue();
         if (value == UINT64_MAX) {auto reason=device->GetDeviceRemovedReason();lostReason.store(FAILED(reason)?reason:DXGI_ERROR_DEVICE_REMOVED, std::memory_order_release);return loss();}
         while (!q.pending.empty() && q.pending.front().fence <= value) q.pending.pop_front();
-        std::erase_if(children,[](const auto& child){return child.expired();});
+        { std::scoped_lock lock(childrenMutex); std::erase_if(children,[](const auto& child){return child.expired();}); }
         return value;
     }
     Result<std::array<std::uint64_t, 3>> completedAll() {
@@ -534,7 +548,7 @@ struct State {
             while (!q.pending.empty() && q.pending.front().fence <= value) q.pending.pop_front();
             out[i] = value;
         }
-        std::erase_if(children,[](const auto& child){return child.expired();});
+        { std::scoped_lock lock(childrenMutex); std::erase_if(children,[](const auto& child){return child.expired();}); }
         return out;
     }
     Result<void> wait(QueueType qType, std::uint64_t value, std::chrono::milliseconds timeout) {
@@ -2676,6 +2690,9 @@ public:
     Result<FormatSupport> queryFormatSupport(Format format) override {
         auto status = state->check();
         if (!status) return std::unexpected(status.error());
+        return queryFormatSupportUnchecked(format);
+    }
+    Result<FormatSupport> queryFormatSupportUnchecked(Format format) {
         const auto blockInfo = queryFormatBlockInfo(format);
         if (!blockInfo) {
             return invalid("Unknown texture format", ErrorCode::InvalidArgument);
@@ -2754,8 +2771,11 @@ public:
         ResourceStatistics result;
         std::vector<ComPtr<ID3D12Resource>> resources;
         std::vector<ComPtr<ID3D12Heap>> heaps;
-        for (const auto& child : state->children) if (auto live = child.lock()) {
-            ++result.trackedObjects; live->appendResources(resources); live->appendHeaps(heaps);
+        {
+            std::scoped_lock lock(state->childrenMutex);
+            for (const auto& child : state->children) if (auto live = child.lock()) {
+                ++result.trackedObjects; live->appendResources(resources); live->appendHeaps(heaps);
+            }
         }
         std::unordered_set<ID3D12Resource*> placedSet;
         for (const auto& q : state->queues) {
@@ -2821,7 +2841,7 @@ public:
         return &queueViews[queueIndex(type)];
     }
     Result<BufferPtr> createBuffer(BufferDesc desc) override {
-        auto status = state->check(); if (!status) return std::unexpected(status.error());
+        auto status = state->checkForResourceCreation(); if (!status) return std::unexpected(status.error());
         if (!desc.size || desc.size > SIZE_MAX || desc.size > (1ull << 40) || (desc.memory != Memory::Device && desc.memory != Memory::Upload && desc.memory != Memory::Readback) ||
             (desc.storage && desc.memory != Memory::Device)) return invalid("Invalid buffer description", ErrorCode::InvalidArgument);
         if (desc.shared && desc.memory != Memory::Device) return invalid("Shared interop buffers require Device memory", ErrorCode::Unsupported);
@@ -2841,14 +2861,14 @@ public:
         }
         const auto blockInfo = queryFormatBlockInfo(desc.format);
         if ((blockInfo && blockInfo->compressed) || isMultiPlanarFormat(desc.format)) {
-            auto support = queryFormatSupport(desc.format);
+            auto support = queryFormatSupportUnchecked(desc.format);
             if (!support) return std::unexpected(support.error());
             if (!support->texture2D || !support->sampled) {
                 return invalid("D3D12 adapter does not support requested texture format", ErrorCode::Unsupported);
             }
         }
         if (desc.sampleCount > 1u) {
-            auto support = queryFormatSupport(desc.format);
+            auto support = queryFormatSupportUnchecked(desc.format);
             if (!support) return std::unexpected(support.error());
             if ((support->sampleCounts & desc.sampleCount) == 0u) {
                 return invalid("Adapter does not support requested MSAA sample count for this format", ErrorCode::Unsupported);
@@ -2866,7 +2886,7 @@ public:
         return {};
     }
     Result<TexturePtr> createTexture(TextureDesc desc) override {
-        auto status = state->check(); if (!status) return std::unexpected(status.error());
+        auto status = state->checkForResourceCreation(); if (!status) return std::unexpected(status.error());
         status = validateTextureForDevice(desc); if (!status) return std::unexpected(status.error());
         auto texture = std::make_shared<DXTexture>(); texture->owner = state; texture->desc = desc;
         auto nativeDesc = textureNativeDesc(desc);
@@ -3136,19 +3156,19 @@ public:
         return TextureViewPtr(view);
     }
     Result<PipelinePtr> createGraphicsPipeline(const GraphicsPipelineDesc& desc) override {
-        auto status = state->check(); if (!status) return std::unexpected(status.error());
+        auto status = state->checkForResourceCreation(); if (!status) return std::unexpected(status.error());
         const auto targets=desc.renderTargets.value_or(RenderTargetLayout{{desc.colorFormat},{}});
         status=validateRenderTargets(targets,desc.depthState);if(!status)return std::unexpected(status.error());
         if (targets.sampleCount > 1u) {
             for (const auto colorFormat : targets.colors) {
-                auto support = queryFormatSupport(colorFormat);
+                auto support = queryFormatSupportUnchecked(colorFormat);
                 if (!support) return std::unexpected(support.error());
                 if ((support->sampleCounts & targets.sampleCount) == 0u) {
                     return invalid("Adapter does not support pipeline color MSAA sample count", ErrorCode::Unsupported);
                 }
             }
             if (targets.depth) {
-                auto support = queryFormatSupport(*targets.depth);
+                auto support = queryFormatSupportUnchecked(*targets.depth);
                 if (!support) return std::unexpected(support.error());
                 if ((support->sampleCounts & targets.sampleCount) == 0u) {
                     return invalid("Adapter does not support pipeline depth MSAA sample count", ErrorCode::Unsupported);
@@ -3374,8 +3394,15 @@ public:
         mixKey(&pso.NumRenderTargets, sizeof(pso.NumRenderTargets));
         mixKey(pso.RTVFormats, sizeof(DXGI_FORMAT) * pso.NumRenderTargets);
         mixKey(&pso.DSVFormat, sizeof(pso.DSVFormat));
-        if (auto it = state->cachedPsoBlobs.find(psoKey); it != state->cachedPsoBlobs.end() && !it->second.empty()) {
-            pso.CachedPSO = {it->second.data(), it->second.size()};
+        std::vector<std::byte> cachedCopy;
+        {
+            std::scoped_lock lock(state->psoBlobMutex);
+            if (auto it = state->cachedPsoBlobs.find(psoKey); it != state->cachedPsoBlobs.end() && !it->second.empty()) {
+                cachedCopy = it->second;
+            }
+        }
+        if (!cachedCopy.empty()) {
+            pso.CachedPSO = {cachedCopy.data(), cachedCopy.size()};
             result = state->device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline->pso));
             if (FAILED(result)) {
                 pso.CachedPSO = {};
@@ -3388,13 +3415,14 @@ public:
         ComPtr<ID3DBlob> cachedBlob;
         if (SUCCEEDED(pipeline->pso->GetCachedBlob(&cachedBlob)) && cachedBlob && cachedBlob->GetBufferSize() > 0) {
             const auto* bp = static_cast<const std::byte*>(cachedBlob->GetBufferPointer());
+            std::scoped_lock lock(state->psoBlobMutex);
             state->cachedPsoBlobs[psoKey].assign(bp, bp + cachedBlob->GetBufferSize());
         }
         state->track(pipeline);
         return pipeline;
     }
     Result<PipelinePtr> createComputePipeline(const ComputePipelineDesc& desc) override {
-        auto status = state->check(); if (!status) return std::unexpected(status.error());
+        auto status = state->checkForResourceCreation(); if (!status) return std::unexpected(status.error());
         if (desc.compute.stage != ShaderStage::Compute || desc.compute.bytes.empty() ||
             !desc.threadgroupSizeX || !desc.threadgroupSizeY || !desc.threadgroupSizeZ) {
             return invalid("Invalid compute pipeline shader or threadgroup dimensions", ErrorCode::InvalidArgument);

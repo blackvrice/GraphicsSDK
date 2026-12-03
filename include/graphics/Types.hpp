@@ -165,6 +165,8 @@ struct DeviceDesc {
     std::optional<AdapterId> adapter;
     // Opt-in GPU-assisted validation (Vulkan GPU-AV / D3D12 GBV); requires validation=true.
     bool gpuAssistedValidation{};
+    // Opt-in thread-safe createBuffer/createTexture/createGraphicsPipeline/createComputePipeline from worker threads.
+    bool allowConcurrentResourceCreation{};
 };
 // Diagnostic snapshot after pruning completed submissions. Allocation bytes describe
 // unique SDK-held resource allocations, not residency, driver caches or total VRAM.

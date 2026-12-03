@@ -2960,6 +2960,116 @@
       ]
     },
     {
+      "id": "P6-OPT-18",
+      "phase": 6,
+      "group": "P6-OPT",
+      "title": "Vulkan Deferred destruction 격리 후보·2GPU 수명 회귀 및 실측 (Windows 준비)",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P6-OPT-12"
+      ],
+      "work": "단조 fence 시리얼 기반 지연 파괴 큐 격리 후보(experiments/vulkan_opt_candidates/VulkanDeferredRelease.hpp)를 구현하고, Windows 2GPU(GTX 1660 SUPER + Intel UHD 770)에서 P6-OPT-12 동일 1쌍/32쌍 4KiB 프로필의 완료 전 0회수·배치 회수·미제출 즉시 해제·전체 바이트 일치·고정 VVL 1.3.290 0오류를 검증했다.",
+      "done_when": "2GPU 수명·정확성·VVL 0오류 검증 및 기준선 대비 실측 보고서.",
+      "evidence": [
+        "docs/V040_PERF_CONCURRENT_REPORT.md",
+        "experiments/vulkan_opt_candidates/VulkanDeferredRelease.hpp",
+        "experiments/vulkan_opt_candidates/VulkanOptCandidatesTests.cpp"
+      ]
+    },
+    {
+      "id": "P6-OPT-19",
+      "phase": 6,
+      "group": "P6-OPT",
+      "title": "Vulkan Descriptor cache/pool 격리 후보·2GPU 수명 회귀 및 실측 (Windows 준비)",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P6-OPT-13"
+      ],
+      "work": "청크 VkDescriptorPool 재사용(vkResetDescriptorPool)과 프레임 내 불변 set 캐시 격리 후보(experiments/vulkan_opt_candidates/VulkanDescriptorCache.hpp)를 구현하고, Windows 2GPU에서 64/256회 반복·교대 바인딩(70.88x~138.17x 단축, pools_created=1), 257번째 한도 초과 거부 원자성 및 고정 VVL 1.3.290 0오류를 검증했다.",
+      "done_when": "2GPU 반복·교대 바인딩·한도 거부·VVL 0오류 검증 및 기준선 대비 실측 보고서.",
+      "evidence": [
+        "docs/V040_PERF_CONCURRENT_REPORT.md",
+        "experiments/vulkan_opt_candidates/VulkanDescriptorCache.hpp",
+        "experiments/vulkan_opt_candidates/VulkanOptCandidatesTests.cpp"
+      ]
+    },
+    {
+      "id": "P6-OPT-20",
+      "phase": 6,
+      "group": "P6-OPT",
+      "title": "Vulkan Query/RenderPass/Framebuffer cache 격리 후보·2GPU 수명 회귀 및 실측 (Windows 준비)",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P6-OPT-14"
+      ],
+      "work": "VkRenderPass/VkFramebuffer 키 캐시와 Plain 시 VkQueryPool 생략·Timestamp 재사용 격리 후보(experiments/vulkan_opt_candidates/VulkanPassQueryCache.hpp)를 구현하고, Windows 2GPU에서 33x9 RGBA8 1/16 pass Plain/Timestamp 전체 픽셀 일치(1.64x~6.82x 단축), Framebuffer→RenderPass 파괴 순서 및 고정 VVL 1.3.290 0오류를 검증했다.",
+      "done_when": "2GPU 전체 픽셀·타임스탬프·파괴 순서·VVL 0오류 검증 및 기준선 대비 실측 보고서.",
+      "evidence": [
+        "docs/V040_PERF_CONCURRENT_REPORT.md",
+        "experiments/vulkan_opt_candidates/VulkanPassQueryCache.hpp",
+        "experiments/vulkan_opt_candidates/VulkanOptCandidatesTests.cpp"
+      ]
+    },
+    {
+      "id": "P6-OPT-21",
+      "phase": 6,
+      "group": "P6-OPT",
+      "title": "Vulkan Command recording/sync 풀링 격리 후보·2GPU 수명 회귀 및 실측 (Windows 준비)",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P6-OPT-15"
+      ],
+      "work": "VkCommandPool+VkCommandBuffer+VkFence 재사용 풀 격리 후보(experiments/vulkan_opt_candidates/VulkanSubmitPool.hpp) 및 RingRanges O(1) 조회 최적화를 구현하고, Windows 2GPU에서 16x4KiB 1/4/16제출 전체 바이트 일치(1.89x~5.69x 단축) 및 고정 VVL 1.3.290 0오류를 검증했다.",
+      "done_when": "2GPU 제출 단위별 전체 바이트·VVL 0오류 검증 및 기준선 대비 실측 보고서.",
+      "evidence": [
+        "docs/V040_PERF_CONCURRENT_REPORT.md",
+        "experiments/vulkan_opt_candidates/VulkanSubmitPool.hpp",
+        "experiments/vulkan_upload_ring/RingRanges.hpp"
+      ]
+    },
+    {
+      "id": "P6-OPT-22",
+      "phase": 6,
+      "group": "P6-OPT",
+      "title": "0.4.0 제품 Vulkan 풀링·캐시 통합 및 Opt-in Thread-safe Device 리소스/파이프라인 생성",
+      "status": "done",
+      "gate": "followup",
+      "depends_on": [
+        "P6-OPT-18",
+        "P6-OPT-19",
+        "P6-OPT-20",
+        "P6-OPT-21"
+      ],
+      "work": "검증된 VkFence/VkCommandPool/VkQueryPool 재사용 풀과 VkRenderPass 캐시를 제품 src/backends/vulkan/Vulkan.cpp에 통합(전용 메모리 할당 정책 P6-POOL-05 보존)하고, DeviceDesc::allowConcurrentResourceCreation opt-in으로 D3D12/Vulkan 워커 스레드 동시 createBuffer/createTexture/createGraphicsPipeline/createComputePipeline 생성을 구현해 Windows 2GPU(D3D12 GBV·WARP·Vulkan 고정 VVL 1.3.290 0오류) 및 전체 회귀 CTest로 검증했다.",
+      "done_when": "제품 Vulkan 풀링·캐시 통합과 4스레드 동시 생성·기본 거부 계약·2GPU Validation 0오류 및 전체 회귀 CTest 통과.",
+      "evidence": [
+        "docs/V040_PERF_CONCURRENT_REPORT.md",
+        "tests/ConcurrentDevice040Tests.cpp"
+      ]
+    },
+    {
+      "id": "P6-OPT-23",
+      "phase": 6,
+      "group": "P6-OPT",
+      "title": "0.4.0 Vulkan 풀링·캐시 및 Thread-safe Device Linux Vulkan·macOS Metal 실기/CI 검증",
+      "status": "todo",
+      "gate": "followup",
+      "depends_on": [
+        "P6-OPT-22"
+      ],
+      "work": "P6-OPT-22의 제품 Vulkan 풀링·캐시 통합 및 DeviceDesc::allowConcurrentResourceCreation 동시 리소스 생성 계약을 Linux Vulkan 및 macOS Metal 환경에서 실기/CI 검증한다.",
+      "done_when": "Linux Vulkan 및 macOS Metal에서 gfx_concurrent_device_040_tests 통과.",
+      "requires": "Linux Vulkan 및 macOS Metal 실행 환경(CI 또는 실기)",
+      "evidence": [
+        "docs/V040_PERF_CONCURRENT_REPORT.md",
+        "tests/ConcurrentDevice040Tests.cpp"
+      ]
+    },
+    {
       "id": "P7-PKG-01",
       "phase": 7,
       "group": "P7-PKG",

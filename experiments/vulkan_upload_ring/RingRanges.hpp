@@ -8,6 +8,7 @@
 #include <expected>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 namespace gfx::upload_ring_experiment {
 
@@ -63,22 +64,22 @@ public:
     }
 
     [[nodiscard]] bool canWrite(Ticket ticket) const {
-        const auto it = std::ranges::find(entries_, ticket, &Entry::ticket);
-        return it != entries_.end() && it->status == Status::writable;
+        const auto* entry = findEntry(ticket);
+        return entry != nullptr && entry->status == Status::writable;
     }
 
     [[nodiscard]] bool seal(Ticket ticket) {
-        const auto it = std::ranges::find(entries_, ticket, &Entry::ticket);
-        if (it == entries_.end() || it->status != Status::writable) return false;
-        it->status = Status::recorded;
+        auto* entry = findEntry(ticket);
+        if (!entry || entry->status != Status::writable) return false;
+        entry->status = Status::recorded;
         return true;
     }
 
     [[nodiscard]] bool cancel(Ticket ticket) {
-        const auto it = std::ranges::find(entries_, ticket, &Entry::ticket);
-        if (it == entries_.end() || (it->status != Status::writable && it->status != Status::recorded))
+        auto* entry = findEntry(ticket);
+        if (!entry || (entry->status != Status::writable && entry->status != Status::recorded))
             return false;
-        it->status = Status::cancelled;
+        entry->status = Status::cancelled;
         reclaim();
         return true;
     }
@@ -91,8 +92,8 @@ public:
         for (std::size_t i = 0; i < tickets.size(); ++i) {
             const auto prior = tickets.first(i);
             if (std::ranges::find(prior, tickets[i]) != prior.end()) return false;
-            const auto it = std::ranges::find(entries_, tickets[i], &Entry::ticket);
-            if (it == entries_.end() || it->status != Status::recorded) return false;
+            const auto* entry = findEntry(tickets[i]);
+            if (!entry || entry->status != Status::recorded) return false;
         }
         return true;
     }
@@ -100,9 +101,9 @@ public:
     [[nodiscard]] bool submit(std::span<const Ticket> tickets, Fence fence) {
         if (!canSubmit(tickets, fence)) return false;
         for (auto ticket : tickets) {
-            auto it = std::ranges::find(entries_, ticket, &Entry::ticket);
-            it->status = Status::submitted;
-            it->fence = fence.value;
+            auto* entry = findEntry(ticket);
+            entry->status = Status::submitted;
+            entry->fence = fence.value;
         }
         lastSubmission_ = fence.value;
         return true;
@@ -132,6 +133,21 @@ private:
         std::uint64_t fence;
         [[nodiscard]] Ticket ticket() const { return range.ticket; }
     };
+
+    // entries_ grows monotonically by serial via push_back/pop_front, enabling O(1) direct indexing.
+    [[nodiscard]] const Entry* findEntry(Ticket ticket) const {
+        if (ticket.device != device_ || entries_.empty()) return nullptr;
+        const auto firstSerial = entries_.front().range.ticket.serial;
+        if (ticket.serial < firstSerial) return nullptr;
+        const auto index = ticket.serial - firstSerial;
+        if (index >= entries_.size()) return nullptr;
+        const auto& entry = entries_[static_cast<std::size_t>(index)];
+        return entry.range.ticket == ticket ? &entry : nullptr;
+    }
+
+    [[nodiscard]] Entry* findEntry(Ticket ticket) {
+        return const_cast<Entry*>(std::as_const(*this).findEntry(ticket));
+    }
 
     void reclaim() {
         while (!entries_.empty()) {
