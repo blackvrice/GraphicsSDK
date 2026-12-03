@@ -5,7 +5,7 @@
 #include <memory>
 
 namespace gfx {
-enum class VertexFormat { Float, Float2, Float3, Float4, UNorm8x4 };
+enum class VertexFormat { Float, Float2, Float3, Float4, UNorm8x4, Float16x2, Float16x4, SInt, UInt, SNorm8x4, UNorm16x2, UNorm16x4 };
 enum class VertexInputRate { Vertex, Instance };
 struct VertexBufferLayout {
     std::uint32_t slot{}, stride{};

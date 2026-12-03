@@ -52,7 +52,14 @@ enum class Format {
     P010,
     D24UNormS8UInt,
     D32FloatS8UInt,
-    D16UNorm
+    D16UNorm,
+    R16Float,
+    RG16Float,
+    R32Float,
+    RG32Float,
+    RGBA32Float,
+    R11G11B10Float,
+    R32UInt
 };
 struct FormatBlockInfo {
     std::uint32_t blockWidth{1};
@@ -143,6 +150,13 @@ struct TextureCopyRegion {
     std::uint32_t z{};
     std::uint32_t depth{1};
     std::uint32_t planeSlice{};
+};
+struct TextureToTextureCopyRegion {
+    std::uint32_t srcX{}, srcY{}, srcZ{};
+    std::uint32_t srcMipLevel{}, srcArrayLayer{};
+    std::uint32_t dstX{}, dstY{}, dstZ{};
+    std::uint32_t dstMipLevel{}, dstArrayLayer{};
+    std::uint32_t width{}, height{}, depth{1};
 };
 struct Fence { std::uint64_t value{}, device{}; };
 struct DeviceDesc {

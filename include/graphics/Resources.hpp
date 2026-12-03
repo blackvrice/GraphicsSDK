@@ -11,6 +11,13 @@ public:
     [[nodiscard]] virtual BufferDesc description() const = 0;
     [[nodiscard]] virtual Result<void> write(std::uint64_t offset, std::span<const std::byte> data) = 0;
     [[nodiscard]] virtual Result<std::vector<std::byte>> read(std::uint64_t offset, std::uint64_t bytes) = 0;
+    // Zero-allocation readback into a caller-provided span.
+    [[nodiscard]] virtual Result<void> readInto(std::uint64_t offset, std::span<std::byte> destination) {
+        auto bytes = read(offset, destination.size());
+        if (!bytes) return std::unexpected(bytes.error());
+        if (!destination.empty()) std::copy(bytes->begin(), bytes->end(), destination.begin());
+        return {};
+    }
 };
 class Texture {
 public:

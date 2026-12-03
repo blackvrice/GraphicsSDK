@@ -74,8 +74,62 @@ DXGI_FORMAT native(Format format) {
     case Format::D24UNormS8UInt: return DXGI_FORMAT_D24_UNORM_S8_UINT;
     case Format::D32FloatS8UInt: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     case Format::D16UNorm: return DXGI_FORMAT_D16_UNORM;
+    case Format::R16Float: return DXGI_FORMAT_R16_FLOAT;
+    case Format::RG16Float: return DXGI_FORMAT_R16G16_FLOAT;
+    case Format::R32Float: return DXGI_FORMAT_R32_FLOAT;
+    case Format::RG32Float: return DXGI_FORMAT_R32G32_FLOAT;
+    case Format::RGBA32Float: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case Format::R11G11B10Float: return DXGI_FORMAT_R11G11B10_FLOAT;
+    case Format::R32UInt: return DXGI_FORMAT_R32_UINT;
     default: return DXGI_FORMAT_UNKNOWN;
     }
+}
+D3D12_TEXTURE_ADDRESS_MODE toD3D12Address(SamplerAddress a) {
+    switch (a) {
+    case SamplerAddress::Clamp: return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    case SamplerAddress::Repeat: return D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    case SamplerAddress::Mirror: return D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+    case SamplerAddress::Border: return D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    }
+    return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+}
+D3D12_STATIC_BORDER_COLOR toD3D12Border(SamplerBorderColor c) {
+    switch (c) {
+    case SamplerBorderColor::TransparentBlack: return D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    case SamplerBorderColor::OpaqueBlack: return D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+    case SamplerBorderColor::OpaqueWhite: return D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE;
+    }
+    return D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+}
+D3D12_STATIC_SAMPLER_DESC makeD3D12StaticSampler(const StaticSampler& entry, D3D12_SHADER_VISIBILITY vis) {
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    const bool isCmp = entry.compareOp != SamplerCompareOp::None;
+    if (entry.maxAnisotropy > 1u) {
+        sampler.Filter = isCmp ? D3D12_FILTER_COMPARISON_ANISOTROPIC : D3D12_FILTER_ANISOTROPIC;
+    } else if (entry.filter == SamplerFilter::Point) {
+        if (entry.mipFilter == SamplerMipFilter::Nearest)
+            sampler.Filter = isCmp ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT;
+        else
+            sampler.Filter = isCmp ? D3D12_FILTER_COMPARISON_MIN_MAG_POINT_MIP_LINEAR : D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR;
+    } else {
+        if (entry.mipFilter == SamplerMipFilter::Nearest)
+            sampler.Filter = isCmp ? D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT : D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        else
+            sampler.Filter = isCmp ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    }
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = toD3D12Address(entry.address);
+    sampler.MipLODBias = entry.mipLodBias;
+    sampler.MaxAnisotropy = entry.maxAnisotropy;
+    sampler.ComparisonFunc = isCmp
+        ? static_cast<D3D12_COMPARISON_FUNC>(static_cast<UINT>(entry.compareOp))
+        : D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.BorderColor = toD3D12Border(entry.borderColor);
+    sampler.MinLOD = entry.minLod;
+    sampler.MaxLOD = entry.maxLod;
+    sampler.ShaderRegister = entry.slot;
+    sampler.RegisterSpace = entry.space;
+    sampler.ShaderVisibility = vis;
+    return sampler;
 }
 D3D12_BLEND toD3D12Blend(BlendFactor f) {
     switch (f) {
@@ -234,6 +288,13 @@ DXGI_FORMAT native(VertexFormat format) {
     case VertexFormat::Float3:return DXGI_FORMAT_R32G32B32_FLOAT;
     case VertexFormat::Float4:return DXGI_FORMAT_R32G32B32A32_FLOAT;
     case VertexFormat::UNorm8x4:return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case VertexFormat::Float16x2:return DXGI_FORMAT_R16G16_FLOAT;
+    case VertexFormat::Float16x4:return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case VertexFormat::SInt:return DXGI_FORMAT_R32_SINT;
+    case VertexFormat::UInt:return DXGI_FORMAT_R32_UINT;
+    case VertexFormat::SNorm8x4:return DXGI_FORMAT_R8G8B8A8_SNORM;
+    case VertexFormat::UNorm16x2:return DXGI_FORMAT_R16G16_UNORM;
+    case VertexFormat::UNorm16x4:return DXGI_FORMAT_R16G16B16A16_UNORM;
     }
     return DXGI_FORMAT_UNKNOWN;
 }
@@ -649,6 +710,20 @@ struct DXBuffer final : Buffer, Retirable {
         if (size) std::memcpy(output.data(), static_cast<std::byte*>(data) + offset, static_cast<size_t>(size));
         D3D12_RANGE written{0, 0}; resource->Unmap(0, &written);
         return output;
+    }
+    Result<void> readInto(std::uint64_t offset, std::span<std::byte> destination) override {
+        auto status = owner->completedAll(); if (!status) return std::unexpected(status.error());
+        const std::uint64_t size = destination.size();
+        if (desc.memory != Memory::Readback || offset > desc.size || size > desc.size - offset)
+            return invalid("Invalid readback buffer range", ErrorCode::InvalidArgument);
+        for (std::size_t q = 0; q < 3; ++q) if ((*status)[q] < tracker->lastUse[q]) return invalid("Readback fence has not completed");
+        if (size == 0) return {};
+        D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + size)}; void* data{};
+        HRESULT result = resource->Map(0, &range, &data);
+        if (FAILED(result)) return owner->failure(result, "Readback Map failed");
+        std::memcpy(destination.data(), static_cast<std::byte*>(data) + offset, static_cast<size_t>(size));
+        D3D12_RANGE written{0, 0}; resource->Unmap(0, &written);
+        return {};
     }
 };
 struct DXTexture final : Texture, Retirable {
@@ -1314,6 +1389,44 @@ struct DXCommands final : CommandList {
         if (owner->profiler) owner->profiler->recordCopy();
         return {};
     }
+    Result<void> copyTextureToTexture(const TexturePtr& srcPtr, const TexturePtr& dstPtr, const TextureToTextureCopyRegion& region) override {
+        auto status = ready(true); if (!status) return status;
+        auto src = owned<DXTexture>(srcPtr); if (!src) return std::unexpected(src.error());
+        auto dst = owned<DXTexture>(dstPtr); if (!dst) return std::unexpected(dst.error());
+        if ((*src)->desc.format != (*dst)->desc.format || (*src)->desc.sampleCount != (*dst)->desc.sampleCount)
+            return invalid("copyTextureToTexture requires matching format and sampleCount", ErrorCode::InvalidArgument);
+        if (isMultiPlanarFormat((*src)->desc.format))
+            return invalid("copyTextureToTexture does not support multi-planar formats", ErrorCode::Unsupported);
+        if (!region.width || !region.height || !region.depth)
+            return invalid("copyTextureToTexture requires non-empty extent", ErrorCode::InvalidArgument);
+        if (region.srcMipLevel >= (*src)->desc.mipLevels || region.srcArrayLayer >= (*src)->desc.arrayLayers ||
+            region.dstMipLevel >= (*dst)->desc.mipLevels || region.dstArrayLayer >= (*dst)->desc.arrayLayers)
+            return invalid("copyTextureToTexture subresource out of range", ErrorCode::InvalidArgument);
+        const UINT sw = std::max(1u, (*src)->desc.width >> region.srcMipLevel);
+        const UINT sh = std::max(1u, (*src)->desc.height >> region.srcMipLevel);
+        const UINT sd = std::max(1u, (*src)->desc.depth >> region.srcMipLevel);
+        const UINT dw = std::max(1u, (*dst)->desc.width >> region.dstMipLevel);
+        const UINT dh = std::max(1u, (*dst)->desc.height >> region.dstMipLevel);
+        const UINT dd = std::max(1u, (*dst)->desc.depth >> region.dstMipLevel);
+        if (region.srcX > sw || region.width > sw - region.srcX || region.srcY > sh || region.height > sh - region.srcY ||
+            region.srcZ > sd || region.depth > sd - region.srcZ ||
+            region.dstX > dw || region.width > dw - region.dstX || region.dstY > dh || region.height > dh - region.dstY ||
+            region.dstZ > dd || region.depth > dd - region.dstZ)
+            return invalid("copyTextureToTexture region out of bounds", ErrorCode::InvalidArgument);
+        if (current(**src) != ResourceState::CopySource || current(**dst) != ResourceState::CopyDestination)
+            return invalid("copyTextureToTexture requires CopySource and CopyDestination states");
+        const UINT srcSub = region.srcMipLevel + region.srcArrayLayer * (*src)->desc.mipLevels;
+        const UINT dstSub = region.dstMipLevel + region.dstArrayLayer * (*dst)->desc.mipLevels;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{(*src)->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        srcLoc.SubresourceIndex = srcSub;
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{(*dst)->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dstLoc.SubresourceIndex = dstSub;
+        D3D12_BOX box{region.srcX, region.srcY, region.srcZ, region.srcX + region.width, region.srcY + region.height, region.srcZ + region.depth};
+        use((*src)->tracker, (*src)->resource, Memory::Device, false);
+        use((*dst)->tracker, (*dst)->resource, Memory::Device, true);
+        list->CopyTextureRegion(&dstLoc, region.dstX, region.dstY, region.dstZ, &srcLoc, &box);
+        return {};
+    }
     Result<void> beginRenderPass(const TexturePtr& ptr, Color clear) override {
         auto status = ready(true); if (!status) return status;
         if (qType != QueueType::Graphics) return invalid("beginRenderPass requires a Graphics command list", ErrorCode::InvalidArgument);
@@ -1403,6 +1516,24 @@ struct DXCommands final : CommandList {
         boundResources.clear();
         list->SetPipelineState(object->pso.Get()); list->SetGraphicsRootSignature(object->root.Get());
         list->IASetPrimitiveTopology(toD3D12Topology(object->topology)); return {};
+    }
+    Result<void> setPushConstants(std::uint32_t offsetBytes, std::span<const std::byte> data) override {
+        auto status = ready(!renderPass); if (!status) return status;
+        const auto& active = renderPass ? pipeline : computePipeline;
+        if (!active) return invalid("setPushConstants requires an active pipeline");
+        const auto& pc = active->bindings.pushConstants;
+        if (pc.size == 0u) return invalid("Active pipeline declares no pushConstants");
+        if (data.empty() || (offsetBytes % 4u) != 0u || (data.size() % 4u) != 0u ||
+            offsetBytes > pc.size || data.size() > pc.size - offsetBytes)
+            return invalid("Push constant offset/size must be 4-byte aligned and within PushConstantRange", ErrorCode::InvalidArgument);
+        const UINT rootParamIdx = static_cast<UINT>(active->bindings.entries.size());
+        const UINT numWords = static_cast<UINT>(data.size() / 4u);
+        if (renderPass) {
+            list->SetGraphicsRoot32BitConstants(rootParamIdx, numWords, data.data(), offsetBytes / 4u);
+        } else {
+            list->SetComputeRoot32BitConstants(rootParamIdx, numWords, data.data(), offsetBytes / 4u);
+        }
+        return {};
     }
     Result<void> bindTexture(const TexturePtr& ptr) override {
         auto status = ready(); if (!status) return status;
@@ -1659,6 +1790,64 @@ struct DXCommands final : CommandList {
         retain(*sig);
         list->ExecuteIndirect(sig->Get(), drawCount, (*argBuf)->resource.Get(), argsOffset, nullptr, 0);
         if (owner->profiler) owner->profiler->recordDraw(true, drawCount);
+        return {};
+    }
+    Result<void> drawIndirectCount(
+        const BufferPtr& argsBuffer, std::uint64_t argsOffset,
+        const BufferPtr& countBuffer, std::uint64_t countOffset,
+        UINT maxDrawCount, UINT stride) override {
+        auto status = drawReady(); if (!status) return status;
+        if (!maxDrawCount || maxDrawCount > owner->caps.maxDrawIndirectCount)
+            return invalid("drawIndirectCount maxDrawCount out of supported range", ErrorCode::InvalidArgument);
+        if (stride < sizeof(DrawIndirectCommand) || (stride % 4u) != 0u || (argsOffset % 4u) != 0u || (countOffset % 4u) != 0u)
+            return invalid("drawIndirectCount offsets and stride must be 4-byte aligned", ErrorCode::InvalidArgument);
+        auto argBuf = owned<DXBuffer>(argsBuffer); if (!argBuf) return std::unexpected(argBuf.error());
+        auto cntBuf = owned<DXBuffer>(countBuffer); if (!cntBuf) return std::unexpected(cntBuf.error());
+        if ((*argBuf)->desc.memory == Memory::Readback || (*cntBuf)->desc.memory == Memory::Readback)
+            return invalid("Readback buffer cannot be used for indirect count draw", ErrorCode::InvalidArgument);
+        if (current(**argBuf) != ResourceState::IndirectArgument || current(**cntBuf) != ResourceState::IndirectArgument)
+            return invalid("drawIndirectCount requires ResourceState::IndirectArgument on both args and count buffers");
+        const std::uint64_t spanBytes = static_cast<std::uint64_t>(maxDrawCount - 1u) * stride + sizeof(DrawIndirectCommand);
+        if (argsOffset > (*argBuf)->desc.size || spanBytes > (*argBuf)->desc.size - argsOffset ||
+            countOffset > (*cntBuf)->desc.size || 4u > (*cntBuf)->desc.size - countOffset)
+            return invalid("drawIndirectCount buffer range exceeded", ErrorCode::InvalidArgument);
+        status = indirectInputReady(); if (!status) return status;
+        auto sig = owner->indirectSignature(0u, stride); if (!sig) return std::unexpected(sig.error());
+        use((*argBuf)->tracker, (*argBuf)->resource, (*argBuf)->desc.memory);
+        use((*cntBuf)->tracker, (*cntBuf)->resource, (*cntBuf)->desc.memory);
+        retain(*sig);
+        list->ExecuteIndirect(sig->Get(), maxDrawCount, (*argBuf)->resource.Get(), argsOffset, (*cntBuf)->resource.Get(), countOffset);
+        if (owner->profiler) owner->profiler->recordDraw(false, maxDrawCount);
+        return {};
+    }
+    Result<void> drawIndexedIndirectCount(
+        const BufferPtr& argsBuffer, std::uint64_t argsOffset,
+        const BufferPtr& countBuffer, std::uint64_t countOffset,
+        UINT maxDrawCount, UINT stride) override {
+        auto status = drawReady(); if (!status) return status;
+        if (!maxDrawCount || maxDrawCount > owner->caps.maxDrawIndirectCount)
+            return invalid("drawIndexedIndirectCount maxDrawCount out of supported range", ErrorCode::InvalidArgument);
+        if (stride < sizeof(DrawIndexedIndirectCommand) || (stride % 4u) != 0u || (argsOffset % 4u) != 0u || (countOffset % 4u) != 0u)
+            return invalid("drawIndexedIndirectCount offsets and stride must be 4-byte aligned", ErrorCode::InvalidArgument);
+        if (!indexBuffer || !indexState(current(*indexBuffer)))
+            return invalid("Missing or stale index buffer binding");
+        auto argBuf = owned<DXBuffer>(argsBuffer); if (!argBuf) return std::unexpected(argBuf.error());
+        auto cntBuf = owned<DXBuffer>(countBuffer); if (!cntBuf) return std::unexpected(cntBuf.error());
+        if ((*argBuf)->desc.memory == Memory::Readback || (*cntBuf)->desc.memory == Memory::Readback)
+            return invalid("Readback buffer cannot be used for indirect count draw", ErrorCode::InvalidArgument);
+        if (current(**argBuf) != ResourceState::IndirectArgument || current(**cntBuf) != ResourceState::IndirectArgument)
+            return invalid("drawIndexedIndirectCount requires ResourceState::IndirectArgument on both args and count buffers");
+        const std::uint64_t spanBytes = static_cast<std::uint64_t>(maxDrawCount - 1u) * stride + sizeof(DrawIndexedIndirectCommand);
+        if (argsOffset > (*argBuf)->desc.size || spanBytes > (*argBuf)->desc.size - argsOffset ||
+            countOffset > (*cntBuf)->desc.size || 4u > (*cntBuf)->desc.size - countOffset)
+            return invalid("drawIndexedIndirectCount buffer range exceeded", ErrorCode::InvalidArgument);
+        status = indirectInputReady(); if (!status) return status;
+        auto sig = owner->indirectSignature(1u, stride); if (!sig) return std::unexpected(sig.error());
+        use((*argBuf)->tracker, (*argBuf)->resource, (*argBuf)->desc.memory);
+        use((*cntBuf)->tracker, (*cntBuf)->resource, (*cntBuf)->desc.memory);
+        retain(*sig);
+        list->ExecuteIndirect(sig->Get(), maxDrawCount, (*argBuf)->resource.Get(), argsOffset, (*cntBuf)->resource.Get(), countOffset);
+        if (owner->profiler) owner->profiler->recordDraw(true, maxDrawCount);
         return {};
     }
     Result<void> setComputePipeline(const PipelinePtr& ptr) override {
@@ -3006,6 +3195,13 @@ public:
                            resource.slot==sampler.slot && resource.count==1)found=true;
                 } else {
                     const auto type = bindingTypeForResource(resource.type);
+                    const auto& pc = pipeline->bindings.pushConstants;
+                    if (type == BindingType::ConstantBuffer && pc.size > 0u &&
+                        pc.space == resource.space && pc.slot == resource.slot && resource.count == 1 &&
+                        (pc.visibility == visibility || pc.visibility == ShaderVisibility::All) &&
+                        resource.minimumBytes <= pc.size) {
+                        found = true;
+                    }
                     for(UINT i=0;i<pipeline->bindings.entries.size();++i) {
                         const auto& entry=pipeline->bindings.entries[i];
                         if(entry.type==type && entry.space==resource.space && (entry.visibility==visibility || entry.visibility==ShaderVisibility::All) &&
@@ -3028,7 +3224,9 @@ public:
             UINT mask=0;
             for(UINT i=0;i<fragment->description.OutputParameters;++i){D3D12_SIGNATURE_PARAMETER_DESC output{};const HRESULT hr=fragment->native->GetOutputParameterDesc(i,&output);if(FAILED(hr))return state->failure(hr,"Pixel output parameter failed");
                 if(output.SystemValueType!=D3D_NAME_TARGET)return invalid("Only floating-point SV_Target color outputs are supported",ErrorCode::Unsupported);
-                if(output.SemanticIndex>=targets.colors.size() || output.ComponentType!=D3D_REGISTER_COMPONENT_FLOAT32)return invalid("Pixel output does not match color attachments",ErrorCode::InvalidArgument);
+                const auto expectedComp = targets.colors[output.SemanticIndex] == Format::R32UInt
+                    ? D3D_REGISTER_COMPONENT_UINT32 : D3D_REGISTER_COMPONENT_FLOAT32;
+                if(output.SemanticIndex>=targets.colors.size() || output.ComponentType!=expectedComp)return invalid("Pixel output does not match color attachments",ErrorCode::InvalidArgument);
                 mask|=1u<<output.SemanticIndex;
             }
             if(mask!=(1u<<targets.colors.size())-1)return invalid("Pixel shader must write every color attachment",ErrorCode::InvalidArgument);
@@ -3037,9 +3235,18 @@ public:
         for(const auto& binding:desc.vertexLayout.buffers) {
             VertexRequirement requirement{binding.slot,binding.stride,0,1,binding.rate};
             for(const auto& attribute:desc.vertexLayout.attributes)if(attribute.slot==binding.slot) {
-                UINT bytes=attribute.format==VertexFormat::Float?4:attribute.format==VertexFormat::Float2?8:attribute.format==VertexFormat::Float3?12:attribute.format==VertexFormat::Float4?16:4;
+                UINT bytes=4, align=4;
+                switch(attribute.format) {
+                case VertexFormat::Float: case VertexFormat::SInt: case VertexFormat::UInt: bytes=4; align=4; break;
+                case VertexFormat::Float2: bytes=8; align=4; break;
+                case VertexFormat::Float3: bytes=12; align=4; break;
+                case VertexFormat::Float4: bytes=16; align=4; break;
+                case VertexFormat::UNorm8x4: case VertexFormat::SNorm8x4: bytes=4; align=1; break;
+                case VertexFormat::Float16x2: case VertexFormat::UNorm16x2: bytes=4; align=2; break;
+                case VertexFormat::Float16x4: case VertexFormat::UNorm16x4: bytes=8; align=2; break;
+                }
                 requirement.extent=std::max(requirement.extent,attribute.offset+bytes);
-                if(attribute.format!=VertexFormat::UNorm8x4)requirement.alignment=4;
+                requirement.alignment=std::max(requirement.alignment,align);
                 inputs.push_back({attribute.semantic.c_str(),attribute.semanticIndex,native(attribute.format),binding.slot,attribute.offset,
                     binding.rate==VertexInputRate::Vertex?D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA:D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,binding.rate==VertexInputRate::Vertex?0u:1u});
             }
@@ -3052,13 +3259,18 @@ public:
             ranges[i]={isSampledTextureBinding(entry.type)?D3D12_DESCRIPTOR_RANGE_TYPE_SRV:D3D12_DESCRIPTOR_RANGE_TYPE_CBV,entry.count,entry.slot,entry.space,0};
             parameters[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;parameters[i].DescriptorTable={1,&ranges[i]};parameters[i].ShaderVisibility=native(entry.visibility);
         }
+        if (pipeline->bindings.pushConstants.size > 0u) {
+            D3D12_ROOT_PARAMETER pcParam{};
+            pcParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            pcParam.Constants.ShaderRegister = pipeline->bindings.pushConstants.slot;
+            pcParam.Constants.RegisterSpace = pipeline->bindings.pushConstants.space;
+            pcParam.Constants.Num32BitValues = pipeline->bindings.pushConstants.size / 4u;
+            pcParam.ShaderVisibility = native(pipeline->bindings.pushConstants.visibility);
+            parameters.push_back(pcParam);
+        }
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
         for(const auto& entry:pipeline->bindings.samplers) {
-            D3D12_STATIC_SAMPLER_DESC sampler{};
-            sampler.Filter=entry.filter==SamplerFilter::Point?D3D12_FILTER_MIN_MAG_MIP_POINT:D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-            sampler.AddressU=sampler.AddressV=sampler.AddressW=entry.address==SamplerAddress::Clamp?D3D12_TEXTURE_ADDRESS_MODE_CLAMP:D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;sampler.MaxLOD=D3D12_FLOAT32_MAX;sampler.MaxAnisotropy=1;
-            sampler.ShaderRegister=entry.slot;sampler.RegisterSpace=entry.space;sampler.ShaderVisibility=native(entry.visibility);samplers.push_back(sampler);
+            samplers.push_back(makeD3D12StaticSampler(entry, native(entry.visibility)));
         }
         D3D12_ROOT_SIGNATURE_DESC root{};
         root.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -3228,6 +3440,13 @@ public:
                 }
             } else {
                 const auto expectedType = bindingTypeForResource(resource.type);
+                const auto& pc = pipeline->bindings.pushConstants;
+                if (expectedType == BindingType::ConstantBuffer && pc.size > 0u &&
+                    pc.space == resource.space && pc.slot == resource.slot && resource.count == 1 &&
+                    (pc.visibility == ShaderVisibility::Compute || pc.visibility == ShaderVisibility::All) &&
+                    resource.minimumBytes <= pc.size) {
+                    found = true;
+                }
                 for (UINT i = 0; i < pipeline->bindings.entries.size(); ++i) {
                     const auto& entry = pipeline->bindings.entries[i];
                     if (entry.type == expectedType && entry.space == resource.space &&
@@ -3256,18 +3475,18 @@ public:
             parameters[i].DescriptorTable = {1, &ranges[i]};
             parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
+        if (pipeline->bindings.pushConstants.size > 0u) {
+            D3D12_ROOT_PARAMETER pcParam{};
+            pcParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            pcParam.Constants.ShaderRegister = pipeline->bindings.pushConstants.slot;
+            pcParam.Constants.RegisterSpace = pipeline->bindings.pushConstants.space;
+            pcParam.Constants.Num32BitValues = pipeline->bindings.pushConstants.size / 4u;
+            pcParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            parameters.push_back(pcParam);
+        }
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
         for (const auto& entry : pipeline->bindings.samplers) {
-            D3D12_STATIC_SAMPLER_DESC sampler{};
-            sampler.Filter = entry.filter == SamplerFilter::Point ? D3D12_FILTER_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-            sampler.AddressU = sampler.AddressV = sampler.AddressW = entry.address == SamplerAddress::Clamp ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            sampler.MaxLOD = D3D12_FLOAT32_MAX;
-            sampler.MaxAnisotropy = 1;
-            sampler.ShaderRegister = entry.slot;
-            sampler.RegisterSpace = entry.space;
-            sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            samplers.push_back(sampler);
+            samplers.push_back(makeD3D12StaticSampler(entry, D3D12_SHADER_VISIBILITY_ALL));
         }
         D3D12_ROOT_SIGNATURE_DESC root{};
         root.NumParameters = static_cast<UINT>(parameters.size());

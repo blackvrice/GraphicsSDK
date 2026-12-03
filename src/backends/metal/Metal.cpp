@@ -505,6 +505,13 @@ MTLPixelFormat pixelFormat(Format f) {
     case Format::D24UNormS8UInt: return MTLPixelFormatDepth24Unorm_Stencil8;
     case Format::D32FloatS8UInt: return MTLPixelFormatDepth32Float_Stencil8;
     case Format::D16UNorm: return MTLPixelFormatDepth16Unorm;
+    case Format::R16Float: return MTLPixelFormatR16Float;
+    case Format::RG16Float: return MTLPixelFormatRG16Float;
+    case Format::R32Float: return MTLPixelFormatR32Float;
+    case Format::RG32Float: return MTLPixelFormatRG32Float;
+    case Format::RGBA32Float: return MTLPixelFormatRGBA32Float;
+    case Format::R11G11B10Float: return MTLPixelFormatRG11B10Float;
+    case Format::R32UInt: return MTLPixelFormatR32Uint;
     }
     return MTLPixelFormatInvalid;
 }

@@ -30,6 +30,12 @@ public:
         const BufferPtr& source, const TexturePtr& destination, const TextureCopyRegion& region) = 0;
     [[nodiscard]] virtual Result<void> copyTextureToBufferRegion(
         const TexturePtr& source, const BufferPtr& destination, const TextureCopyRegion& region) = 0;
+    // GPU-to-GPU texture subresource region copy outside an active render pass.
+    [[nodiscard]] virtual Result<void> copyTextureToTexture(
+        const TexturePtr& source, const TexturePtr& destination, const TextureToTextureCopyRegion& region) {
+        (void)source; (void)destination; (void)region;
+        return std::unexpected(Error{ErrorCode::Unsupported, "copyTextureToTexture is unsupported on this backend"});
+    }
     // Resolves a multisampled color texture (sampleCount > 1) into a single-sampled color texture
     // of matching extent and format. Runs outside an active render pass and requires ResolveSource /
     // ResolveDestination states. Depth resolve is Unsupported. Validation rejection is atomic.
@@ -43,6 +49,11 @@ public:
     [[nodiscard]] virtual Result<void> bindTextureView(const TextureViewPtr&) = 0;
     // Complete immutable snapshot for the current pipeline. Failure preserves the previous set.
     [[nodiscard]] virtual Result<void> bindResources(const ResourceBindings&) = 0;
+    // Updates push/root constants (4-byte aligned offset and size, within active pipeline's PushConstantRange).
+    [[nodiscard]] virtual Result<void> setPushConstants(std::uint32_t offsetBytes, std::span<const std::byte> data) {
+        (void)offsetBytes; (void)data;
+        return std::unexpected(Error{ErrorCode::Unsupported, "setPushConstants is unsupported on this backend"});
+    }
     // size=0 means the remaining bytes. Layout stride must match at draw time.
     [[nodiscard]] virtual Result<void> bindVertexBuffer(std::uint32_t slot, const BufferPtr&, std::uint32_t stride, std::uint64_t offset=0, std::uint64_t size=0) = 0;
     [[nodiscard]] virtual Result<void> bindIndexBuffer(const BufferPtr&, IndexFormat, std::uint64_t offset=0, std::uint64_t size=0) = 0;
@@ -66,6 +77,21 @@ public:
     [[nodiscard]] virtual Result<void> drawIndexedIndirect(
         const BufferPtr& argsBuffer, std::uint64_t argsOffset = 0,
         std::uint32_t drawCount = 1, std::uint32_t stride = sizeof(DrawIndexedIndirectCommand)) = 0;
+    // GPU-driven count-buffer indirect draw (drawCount read from countBuffer[countOffset], clamped by maxDrawCount).
+    [[nodiscard]] virtual Result<void> drawIndirectCount(
+        const BufferPtr& argsBuffer, std::uint64_t argsOffset,
+        const BufferPtr& countBuffer, std::uint64_t countOffset,
+        std::uint32_t maxDrawCount, std::uint32_t stride = sizeof(DrawIndirectCommand)) {
+        (void)argsBuffer; (void)argsOffset; (void)countBuffer; (void)countOffset; (void)maxDrawCount; (void)stride;
+        return std::unexpected(Error{ErrorCode::Unsupported, "drawIndirectCount is unsupported on this backend"});
+    }
+    [[nodiscard]] virtual Result<void> drawIndexedIndirectCount(
+        const BufferPtr& argsBuffer, std::uint64_t argsOffset,
+        const BufferPtr& countBuffer, std::uint64_t countOffset,
+        std::uint32_t maxDrawCount, std::uint32_t stride = sizeof(DrawIndexedIndirectCommand)) {
+        (void)argsBuffer; (void)argsOffset; (void)countBuffer; (void)countOffset; (void)maxDrawCount; (void)stride;
+        return std::unexpected(Error{ErrorCode::Unsupported, "drawIndexedIndirectCount is unsupported on this backend"});
+    }
     // Compute commands run outside an active render pass.
     [[nodiscard]] virtual Result<void> setComputePipeline(const PipelinePtr&) = 0;
     [[nodiscard]] virtual Result<void> bindComputeResources(const ResourceBindings&) = 0;

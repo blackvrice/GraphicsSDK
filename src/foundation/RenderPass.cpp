@@ -11,7 +11,10 @@ auto unsupported(const char* message){return std::unexpected(Error{ErrorCode::Un
 bool uncompressedColorFormat(Format f) {
     return f == Format::RGBA8UNorm || f == Format::RGBA16Float || f == Format::BGRA8UNorm ||
            f == Format::RGBA8SRGB || f == Format::BGRA8SRGB || f == Format::RGB10A2UNorm ||
-           f == Format::R8UNorm || f == Format::RG8UNorm || f == Format::R16UNorm || f == Format::RG16UNorm;
+           f == Format::R8UNorm || f == Format::RG8UNorm || f == Format::R16UNorm || f == Format::RG16UNorm ||
+           f == Format::R16Float || f == Format::RG16Float || f == Format::R32Float ||
+           f == Format::RG32Float || f == Format::RGBA32Float || f == Format::R11G11B10Float ||
+           f == Format::R32UInt;
 }
 bool compressedFormat(Format f) {
     return f >= Format::BC1UNorm && f <= Format::ASTC8x8UNorm;
@@ -85,10 +88,15 @@ Result<FormatBlockInfo> queryFormatBlockInfo(Format format) {
         return FormatBlockInfo{1u, 1u, 1u, false};
     case Format::RG8UNorm:
     case Format::R16UNorm:
+    case Format::R16Float:
     case Format::P010:
     case Format::D16UNorm:
         return FormatBlockInfo{1u, 1u, 2u, false};
     case Format::RG16UNorm:
+    case Format::RG16Float:
+    case Format::R32Float:
+    case Format::R11G11B10Float:
+    case Format::R32UInt:
     case Format::RGBA8UNorm:
     case Format::BGRA8UNorm:
     case Format::RGBA8SRGB:
@@ -98,8 +106,11 @@ Result<FormatBlockInfo> queryFormatBlockInfo(Format format) {
     case Format::D24UNormS8UInt:
         return FormatBlockInfo{1u, 1u, 4u, false};
     case Format::RGBA16Float:
+    case Format::RG32Float:
     case Format::D32FloatS8UInt:
         return FormatBlockInfo{1u, 1u, 8u, false};
+    case Format::RGBA32Float:
+        return FormatBlockInfo{1u, 1u, 16u, false};
     case Format::BC1UNorm:
     case Format::BC4UNorm:
     case Format::ETC2RGB8UNorm:

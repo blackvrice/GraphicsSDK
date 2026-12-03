@@ -1,5 +1,6 @@
 #include <graphics/Bindings.hpp>
 #include <array>
+#include <cmath>
 
 namespace gfx {
 namespace {
@@ -55,9 +56,24 @@ Result<void> validateBindingLayout(const BindingLayout& layout) {
     }
     for(size_t i=0;i<layout.samplers.size();++i) {
         const auto& s=layout.samplers[i];
+        const bool validAddress = s.address>=SamplerAddress::Clamp && s.address<=SamplerAddress::Border;
+        const bool validMip = s.mipFilter==SamplerMipFilter::Nearest || s.mipFilter==SamplerMipFilter::Linear;
+        const bool validBorder = s.borderColor>=SamplerBorderColor::TransparentBlack && s.borderColor<=SamplerBorderColor::OpaqueWhite;
+        const bool validCompare = s.compareOp>=SamplerCompareOp::None && s.compareOp<=SamplerCompareOp::Always;
+        const bool validAniso = s.maxAnisotropy>=1u && s.maxAnisotropy<=16u;
+        const bool validLod = std::isfinite(s.mipLodBias) && std::isfinite(s.minLod) && std::isfinite(s.maxLod) && s.minLod<=s.maxLod;
         if(s.slot>=16 || s.space>=0xfffffff0u || !valid(s.visibility) ||
-           (s.filter!=SamplerFilter::Point && s.filter!=SamplerFilter::Linear) || (s.address!=SamplerAddress::Clamp && s.address!=SamplerAddress::Repeat))return bad();
+           (s.filter!=SamplerFilter::Point && s.filter!=SamplerFilter::Linear) ||
+           !validAddress || !validMip || !validBorder || !validCompare || !validAniso || !validLod)return bad();
         for(size_t j=0;j<i;++j) {const auto& a=layout.samplers[j];if(a.slot==s.slot && a.space==s.space && overlaps(a.visibility,s.visibility))return bad();}
+    }
+    if(layout.pushConstants.size!=0u) {
+        const auto& pc=layout.pushConstants;
+        if(pc.size>128u || (pc.size%4u)!=0u || pc.slot>=14u || pc.space>=0xfffffff0u || !valid(pc.visibility))return bad();
+        for(const auto& e:layout.entries) {
+            if(e.type==BindingType::ConstantBuffer && e.space==pc.space && overlaps(e.visibility,pc.visibility) &&
+               pc.slot>=e.slot && pc.slot<e.slot+e.count)return bad();
+        }
     }
     return {};
 }

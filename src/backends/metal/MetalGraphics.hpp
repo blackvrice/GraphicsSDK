@@ -1,17 +1,42 @@
 #pragma once
 // Included in the private Metal implementation namespace after State and native types.
 unsigned vertexBytes(VertexFormat f) {
-    switch(f){case VertexFormat::Float:return 4;case VertexFormat::Float2:return 8;case VertexFormat::Float3:return 12;case VertexFormat::Float4:return 16;case VertexFormat::UNorm8x4:return 4;}
+    switch(f){
+    case VertexFormat::Float: case VertexFormat::UNorm8x4: case VertexFormat::Float16x2:
+    case VertexFormat::SInt: case VertexFormat::UInt: case VertexFormat::SNorm8x4: case VertexFormat::UNorm16x2: return 4;
+    case VertexFormat::Float2: case VertexFormat::Float16x4: case VertexFormat::UNorm16x4: return 8;
+    case VertexFormat::Float3: return 12;
+    case VertexFormat::Float4: return 16;
+    }
     return 0;
 }
 MTLVertexFormat vertexFormat(VertexFormat f) {
-    switch(f){case VertexFormat::Float:return MTLVertexFormatFloat;case VertexFormat::Float2:return MTLVertexFormatFloat2;
-    case VertexFormat::Float3:return MTLVertexFormatFloat3;case VertexFormat::Float4:return MTLVertexFormatFloat4;case VertexFormat::UNorm8x4:return MTLVertexFormatUChar4Normalized;}
+    switch(f){
+    case VertexFormat::Float: return MTLVertexFormatFloat;
+    case VertexFormat::Float2: return MTLVertexFormatFloat2;
+    case VertexFormat::Float3: return MTLVertexFormatFloat3;
+    case VertexFormat::Float4: return MTLVertexFormatFloat4;
+    case VertexFormat::UNorm8x4: return MTLVertexFormatUChar4Normalized;
+    case VertexFormat::Float16x2: return MTLVertexFormatHalf2;
+    case VertexFormat::Float16x4: return MTLVertexFormatHalf4;
+    case VertexFormat::SInt: return MTLVertexFormatInt;
+    case VertexFormat::UInt: return MTLVertexFormatUInt;
+    case VertexFormat::SNorm8x4: return MTLVertexFormatChar4Normalized;
+    case VertexFormat::UNorm16x2: return MTLVertexFormatUShort2Normalized;
+    case VertexFormat::UNorm16x4: return MTLVertexFormatUShort4Normalized;
+    }
     return MTLVertexFormatInvalid;
 }
 MTLDataType vertexType(VertexFormat f) {
-    switch(f){case VertexFormat::Float:return MTLDataTypeFloat;case VertexFormat::Float2:return MTLDataTypeFloat2;
-    case VertexFormat::Float3:return MTLDataTypeFloat3;case VertexFormat::Float4:case VertexFormat::UNorm8x4:return MTLDataTypeFloat4;}
+    switch(f){
+    case VertexFormat::Float: return MTLDataTypeFloat;
+    case VertexFormat::Float2: case VertexFormat::Float16x2: case VertexFormat::UNorm16x2: return MTLDataTypeFloat2;
+    case VertexFormat::Float3: return MTLDataTypeFloat3;
+    case VertexFormat::Float4: case VertexFormat::UNorm8x4: case VertexFormat::Float16x4:
+    case VertexFormat::SNorm8x4: case VertexFormat::UNorm16x4: return MTLDataTypeFloat4;
+    case VertexFormat::SInt: return MTLDataTypeInt;
+    case VertexFormat::UInt: return MTLDataTypeUInt;
+    }
     return MTLDataTypeNone;
 }
 Result<id<MTLFunction>> function(State& owner,const ShaderBinary& input,ShaderStage stage) {

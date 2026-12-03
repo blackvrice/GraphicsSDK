@@ -30,6 +30,13 @@ Result<void> validateVertexLayout(const VertexLayout& layout) {
         case VertexFormat::Float3:bytes=12;break;
         case VertexFormat::Float4:bytes=16;break;
         case VertexFormat::UNorm8x4:bytes=4;alignment=1;break;
+        case VertexFormat::Float16x2:bytes=4;alignment=2;break;
+        case VertexFormat::Float16x4:bytes=8;alignment=2;break;
+        case VertexFormat::SInt:bytes=4;alignment=4;break;
+        case VertexFormat::UInt:bytes=4;alignment=4;break;
+        case VertexFormat::SNorm8x4:bytes=4;alignment=1;break;
+        case VertexFormat::UNorm16x2:bytes=4;alignment=2;break;
+        case VertexFormat::UNorm16x4:bytes=8;alignment=2;break;
         default:return bad();
         }
         const auto stride=slots[attribute.slot]->stride;
