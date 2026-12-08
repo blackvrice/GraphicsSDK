@@ -41,6 +41,10 @@ add_library(GraphicsSDKCore STATIC src/foundation/Backend.cpp src/foundation/Ver
 target_compile_definitions(GraphicsSDKCore PRIVATE GFX_SOURCE_SHA256="${GFX_FINGERPRINT}")
 add_library(GraphicsSDK::Core ALIAS GraphicsSDKCore)
 set_target_properties(GraphicsSDKCore PROPERTIES EXPORT_NAME Core CXX_EXTENSIONS OFF)
+if(WIN32)
+  # Debug (/MDd) and Release (/MD) libraries share one install prefix (tools/windows_combined_package.py).
+  set_target_properties(GraphicsSDKCore PROPERTIES DEBUG_POSTFIX d)
+endif()
 target_compile_features(GraphicsSDKCore PUBLIC cxx_std_23)
 target_include_directories(GraphicsSDKCore PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(GFX_ENABLE_METAL)
